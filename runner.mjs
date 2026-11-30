@@ -1212,6 +1212,9 @@ async function syncActiveChat(activeTicket) {
   try {
     const page = await getDirectThreadPage();
 
+    // Pastikan container selalu di-scroll ke bawah agar pesan terbaru dari CS ter-render oleh virtual scroller Instagram
+    await scrollChatToBottom(page);
+
     // 0. Cek dan kirim balasan manual dari Web Dashboard jika ada yang berstatus pending
     await sendPendingOutboundMessages(page, activeTicket);
 
@@ -1233,18 +1236,10 @@ async function syncActiveChat(activeTicket) {
           return true;
         }
 
-        // Abaikan seluruh isi kartu "Nomor telepon / Phone number + Pesan WhatsApp" otomatis dari Instagram
+        // Abaikan kartu tautan kontak otomatis Instagram (hanya jika ada link WhatsApp nyata)
         let cardCheck = el.parentElement;
         for (let step = 0; step < 6 && cardCheck && cardCheck !== document.body; step++) {
-          const cardText = (cardCheck.innerText || '').toLowerCase();
-          if (
-            cardText.length < 220 &&
-            (cardText.includes('pesan whatsapp') ||
-              cardText.includes('panggilan whatsapp') ||
-              cardText.includes('whatsapp message') ||
-              cardText.includes('whatsapp call')) &&
-            (cardText.includes('nomor telepon') || cardText.includes('phone number'))
-          ) {
+          if (cardCheck.querySelector && cardCheck.querySelector('a[href*="whatsapp.com"], a[href*="wa.me"]')) {
             return true;
           }
           cardCheck = cardCheck.parentElement;
@@ -1364,8 +1359,11 @@ async function syncActiveChat(activeTicket) {
       const chatBounds = inputBox ? inputBox.getBoundingClientRect() : null;
 
       function detectDirection(el) {
+        // 1. Cek warna bubble:
+        // - Pesan KELUAR (outgoing) berwarna biru/ungu khas Instagram (blue/purple)
+        // - Pesan MASUK (incoming) berwarna netral/abu-abu di Light Mode (rgb 239..245) maupun Dark Mode (rgb 38..50)
         let isBlue = false;
-        let isGray = false;
+        let isNeutralBubble = false;
         let c = el;
         for (let i = 0; i < 6 && c && c !== document.body; i++) {
           const bg = window.getComputedStyle(c).backgroundColor;
@@ -1376,13 +1374,13 @@ async function syncActiveChat(activeTicket) {
               const g = parseInt(rgb[2], 10);
               const b = parseInt(rgb[3], 10);
               // Bubble biru/ungu khas pesan keluar Instagram (outgoing)
-              if ((b > 150 && b > r + 30) || (b > 180 && g < 200)) {
+              if ((b > 140 && b > r + 20) || (b > 180 && g < 200) || (r > 120 && b > 200 && g < 150)) {
                 isBlue = true;
                 break;
               }
-              // Bubble abu-abu netral CS (incoming)
-              if (Math.abs(r - g) < 20 && Math.abs(g - b) < 20 && r < 200) {
-                isGray = true;
+              // Bubble abu-abu netral CS (incoming) - berlaku di Light Mode maupun Dark Mode!
+              if (Math.abs(r - g) < 25 && Math.abs(g - b) < 25) {
+                isNeutralBubble = true;
               }
             }
           }
@@ -1390,47 +1388,79 @@ async function syncActiveChat(activeTicket) {
         }
         if (isBlue) return 'out';
 
-        // Abaikan banner sistem terpusat (tanpa background bubble dan rata tengah, misal label Meta / divider)
+        // 2. Cek apakah di baris pesan ada avatar iconnet di sebelah kiri
+        // Di Instagram Web, pesan masuk CS selalu memiliki avatar profil di samping kiri
+        let hasAvatarNearLeft = false;
+        let rowAncestor = el;
+        for (let i = 0; i < 8 && rowAncestor && rowAncestor !== document.body; i++) {
+          if (rowAncestor.querySelector && rowAncestor.querySelector('img[alt*="iconnet" i], img[alt*="profile" i], img[src*="cdninstagram"]')) {
+            hasAvatarNearLeft = true;
+            break;
+          }
+          rowAncestor = rowAncestor.parentElement;
+        }
+        if (hasAvatarNearLeft) return 'in';
+
+        const textLen = (el.innerText || '').trim().length;
+
+        // 3. Deteksi banner sistem terpusat (HANYA teks pendek < 70 karakter tanpa bubble)
         const selfStyle = window.getComputedStyle(el);
         const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
-        if (
-          !isBlue &&
-          !isGray &&
-          (selfStyle.textAlign === 'center' || parentStyle?.textAlign === 'center')
-        ) {
+        const isCenteredText = selfStyle.textAlign === 'center' || parentStyle?.textAlign === 'center';
+        if (!isNeutralBubble && isCenteredText && textLen < 70) {
           return 'ignore';
         }
 
+        // 4. Deteksi Posisi Geometris Bubble (Kiri = Incoming CS, Kanan = Outgoing Admin)
+        if (chatBounds && chatBounds.width > 0) {
+          const r = el.getBoundingClientRect();
+          const chatLeft = chatBounds.left;
+          const chatRight = chatBounds.left + chatBounds.width;
+          const distFromLeft = r.left - chatLeft;
+          const distFromRight = chatRight - r.right;
+
+          // Banner sistem terpusat: tepat di tengah dan pendek
+          const chatMid = chatLeft + (chatBounds.width / 2);
+          const bubbleCenter = (r.left + r.right) / 2;
+          if (!isNeutralBubble && textLen < 70 && Math.abs(bubbleCenter - chatMid) < 35 && distFromLeft > 80 && distFromRight > 80) {
+            return 'ignore';
+          }
+
+          // Jika menempel ke kanan -> pesan keluar kita
+          if (distFromRight < 90 && distFromLeft > 120) {
+            return 'out';
+          }
+
+          // Jika menempel ke kiri (dekat avatar) -> pesan masuk CS
+          if (distFromLeft < 150) {
+            return 'in';
+          }
+
+          // Fallback perbandingan jarak dari tepi
+          if (distFromLeft < distFromRight) {
+            return 'in';
+          } else {
+            return 'out';
+          }
+        }
+
+        // 5. Fallback Flexbox Ancestor Alignment
         let isFlexEnd = false;
         let isFlexStart = false;
         let cp = el.parentElement;
-        for (let i = 0; i < 8 && cp && cp !== document.body; i++) {
+        for (let i = 0; i < 6 && cp && cp !== document.body; i++) {
           const style = window.getComputedStyle(cp);
           const jc = style.justifyContent;
-          const ai = style.alignItems;
           const as = style.alignSelf;
-          if (jc === 'flex-end' || jc === 'end' || ai === 'flex-end' || as === 'flex-end') {
+          if (jc === 'flex-end' || jc === 'end' || as === 'flex-end') {
             isFlexEnd = true;
           }
-          if (jc === 'flex-start' || jc === 'start' || ai === 'flex-start' || as === 'flex-start') {
+          if (jc === 'flex-start' || jc === 'start' || as === 'flex-start') {
             isFlexStart = true;
           }
           cp = cp.parentElement;
         }
         if (isFlexEnd && !isFlexStart) return 'out';
-
-        if (chatBounds && chatBounds.width > 0) {
-          const r = el.getBoundingClientRect();
-          const chatMid = chatBounds.left + (chatBounds.width / 2);
-          const bubbleCenter = (r.left + r.right) / 2;
-          // Jika tidak ada background bubble dan berada di tengah-tengah kolom chat -> banner sistem, abaikan!
-          if (!isBlue && !isGray && Math.abs(bubbleCenter - chatMid) < 45) {
-            return 'ignore';
-          }
-          if (bubbleCenter > chatMid && !isGray && !isFlexStart) {
-            return 'out';
-          }
-        }
 
         return 'in';
       }
@@ -1909,9 +1939,13 @@ async function syncActiveChat(activeTicket) {
     if (isClosedByCs) {
       console.log(`\n🏁 [SESI DITUTUP OLEH CS] CS ICONNET telah menutup percakapan.`);
       const finalNow = new Date().toISOString();
-      const isActualTicket = activeTicket.ticket_number && /^[A-Z0-9]{8}$/.test(activeTicket.ticket_number);
+      const resolvedNumber =
+        (directOutcome && directOutcome.type === 'ticket' ? directOutcome.value : null) ||
+        activeTicket.ticket_number ||
+        directOutcome?.value;
+      const isActualTicket = resolvedNumber && /^[A-Z0-9]{8}$/.test(resolvedNumber);
       const finalStatus = isActualTicket ? 'ticket_issued' : 'closed';
-      const finalOutcome = activeTicket.ticket_number || directOutcome?.value || 'Sesi Diakhiri CS (Selesai)';
+      const finalOutcome = resolvedNumber || 'Sesi Diakhiri CS (Selesai)';
 
       await supabase
         .from('tickets')
