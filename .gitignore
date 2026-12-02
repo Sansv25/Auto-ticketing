@@ -11,6 +11,7 @@ node_modules/
 .chrome_instagram_profile/
 .session.json
 .bot_id
+.bot_state.json
 
 # File Sementara & Versi Lokal
 .version

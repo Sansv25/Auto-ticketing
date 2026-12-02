@@ -79,6 +79,43 @@ function getBotId() {
 }
 
 const MY_BOT_ID = getBotId();
+const BOT_STATE_FILE = path.resolve(__dirname, '.bot_state.json');
+
+function loadBotState() {
+  try {
+    if (fs.existsSync(BOT_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BOT_STATE_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          noClosingContinueCount: Number.isFinite(Number(parsed.noClosingContinueCount))
+            ? Math.max(0, Number(parsed.noClosingContinueCount))
+            : 0,
+        };
+      }
+    }
+  } catch { }
+  return { noClosingContinueCount: 0 };
+}
+
+function saveBotState(nextState) {
+  try {
+    fs.writeFileSync(
+      BOT_STATE_FILE,
+      JSON.stringify(
+        {
+          noClosingContinueCount: Math.max(0, Number(nextState?.noClosingContinueCount) || 0),
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
+  } catch { }
+}
+
+// Hitungan berapa kali tiket beruntun lanjut setelah 90 detik tanpa salam penutup CS (maks 2x; tiket ke-3 wajib tunggu!)
+let noClosingContinueCount = loadBotState().noClosingContinueCount;
 let myIgUserId = null;
 let myIgUsername = null;
 let myUserEmail = null;
@@ -668,20 +705,60 @@ async function ensureAuthenticated() {
     try {
       const sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
       if (sessionData?.refresh_token) {
-        const { data, error } = await supabase.auth.setSession({
-          access_token: sessionData.access_token,
-          refresh_token: sessionData.refresh_token,
-        });
-        if (!error && data?.user) {
-          myUserEmail = data.user.email;
-          console.log(`[AUTH] Sesi tersimpan aktif untuk: ${data.user.email}`);
-          await syncRemoteConfig();
-          return;
-        } else if (error) {
-          console.log(`[AUTH] Sesi tersimpan sudah kedaluwarsa (${error.message}). Memerlukan login ulang...`);
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          const { data, error } = await supabase.auth.setSession({
+            access_token: sessionData.access_token,
+            refresh_token: sessionData.refresh_token,
+          });
+          if (!error && data?.user) {
+            myUserEmail = data.user.email;
+            console.log(`[AUTH] Sesi tersimpan aktif untuk: ${data.user.email}`);
+            await syncRemoteConfig();
+            return;
+          }
+
+          // Coba refreshToken eksplisit jika access_token kadaluarsa setelah device mati lama
+          const { data: refData, error: refErr } = await supabase.auth.refreshSession({
+            refresh_token: sessionData.refresh_token,
+          });
+          if (!refErr && refData?.user && refData?.session) {
+            myUserEmail = refData.user.email;
+            fs.writeFileSync(
+              sessionFile,
+              JSON.stringify(
+                {
+                  access_token: refData.session.access_token,
+                  refresh_token: refData.session.refresh_token,
+                  user: refData.user.email,
+                },
+                null,
+                2
+              )
+            );
+            console.log(`[AUTH] Sesi diperbarui otomatis setelah restart untuk: ${refData.user.email}`);
+            await syncRemoteConfig();
+            return;
+          }
+
+          const errMsg = (refErr?.message || error?.message || '').toLowerCase();
+          const isTransientNetwork =
+            errMsg.includes('fetch') ||
+            errMsg.includes('network') ||
+            errMsg.includes('timeout') ||
+            errMsg.includes('econn') ||
+            errMsg.includes('enotfound');
+
+          if (isTransientNetwork && attempt < 5) {
+            console.log(`[AUTH] Menunggu koneksi internet pulih (percobaan ${attempt}/5)...`);
+            await new Promise((r) => setTimeout(r, 3000));
+            continue;
+          }
+
+          console.log(`[AUTH] Sesi tersimpan sudah kedaluwarsa (${refErr?.message || error?.message}). Memerlukan login ulang...`);
           try {
             fs.unlinkSync(sessionFile);
           } catch { }
+          break;
         }
       }
     } catch { }
@@ -728,10 +805,10 @@ async function ensureAuthenticated() {
   await syncRemoteConfig();
 }
 
-// Luncurkan Browser Chrome
+// Luncurkan Browser Chrome (tahan terhadap sisa lockfile akibat laptop mati mendadak)
 async function launchChrome(headless = true) {
   const profileDir = getProfileDir();
-  return await puppeteer.launch({
+  const launchOpts = {
     executablePath: chromePath,
     userDataDir: profileDir,
     headless: headless,
@@ -742,7 +819,30 @@ async function launchChrome(headless = true) {
       '--disable-blink-features=AutomationControlled',
       '--disable-notifications',
     ],
-  });
+  };
+
+  try {
+    return await puppeteer.launch(launchOpts);
+  } catch (err) {
+    // Bersihkan sisa SingletonLock jika device sebelumnya mati mendadak saat Chrome berjalan
+    const lockFiles = ['SingletonLock', 'SingletonSocket', 'SingletonCookie'];
+    let cleaned = false;
+    for (const lf of lockFiles) {
+      const lp = path.join(profileDir, lf);
+      if (fs.existsSync(lp)) {
+        try {
+          fs.unlinkSync(lp);
+          cleaned = true;
+        } catch { }
+      }
+    }
+    if (cleaned) {
+      console.log('ℹ️ [CHROME] Membersihkan sisa lock profil Chrome setelah restart mendadak, mencoba ulang...');
+      await new Promise((r) => setTimeout(r, 1000));
+      return await puppeteer.launch(launchOpts);
+    }
+    throw err;
+  }
 }
 
 // Browser & Tab Persistent Singleton (Membuat sinkronisasi chat instan ~100ms tanpa spawn/kill Chrome berulang kali)
@@ -1119,16 +1219,92 @@ async function sendPendingOutboundMessages(page, activeTicket) {
   }
 }
 
-// Pantau secara pasif sampai CS ICONNET mengirim salam penutup resmi (maks 90 detik)
+function hasCsGoodbyePhrase(text, allowStandaloneGreeting = false) {
+  const lower = (text || '').toLowerCase();
+  if (!lower) return false;
+
+  if (
+    lower.includes('terima kasih telah menghubungi') ||
+    lower.includes('terima kasih telah mengubungi') ||
+    lower.includes('layanan instagram iconnet') ||
+    lower.includes('chat akan kami akhiri') ||
+    lower.includes('percakapan kami akhiri') ||
+    lower.includes('sesi kami akhiri') ||
+    lower.includes('senang dapat membantu') ||
+    lower.includes('selamat beraktivitas') ||
+    lower.includes('sehat selalu') ||
+    lower.includes('terima kasih kembali') ||
+    lower.includes('sampai jumpa')
+  ) {
+    return true;
+  }
+
+  if (
+    allowStandaloneGreeting &&
+    (lower.includes('selamat pagi') ||
+      lower.includes('selamat siang') ||
+      lower.includes('selamat sore') ||
+      lower.includes('selamat malam'))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+// Pantau secara pasif sampai CS ICONNET mengirim salam penutup resmi.
+// Aturan baru:
+// - Maksimal 2x tiket berturut-turut boleh lanjut jika >90 detik belum ada salam penutup CS.
+// - Pada tiket ke-3 (noClosingContinueCount >= 2), WAJIB menunggu sampai CS mengirim salam penutup resmi!
 async function waitForCsSessionClose(page, closingText, activeTicketId) {
-  console.log(`⏳ [MENUNGGU PENUTUPAN CS] Memantau salam penutup dari CS ICONNET (maks 90 detik)...`);
+  const mustWaitForClosing = noClosingContinueCount >= 2;
+  if (mustWaitForClosing) {
+    console.log(
+      `⏳ [MENUNGGU PENUTUPAN CS • TIKET KE-3] Sudah ${noClosingContinueCount}x lanjut tanpa salam penutup. Tiket ini WAJIB menunggu sampai CS mengirim salam penutup resmi!`
+    );
+  } else {
+    console.log(
+      `⏳ [MENUNGGU PENUTUPAN CS] Memantau salam penutup dari CS ICONNET (maks 90 detik | toleransi ke-${noClosingContinueCount + 1}/2)...`
+    );
+  }
+
   const startWait = Date.now();
   const maxWaitMs = 90000;
   const closingSnippet = (closingText || '').slice(0, 30).toLowerCase();
   let answeredFollowUp = false;
+  let loggedMustWait = false;
+  let loopCount = 0;
 
-  while (Date.now() - startWait < maxWaitMs) {
+  while (true) {
     await new Promise((r) => setTimeout(r, 4000));
+    loopCount++;
+
+    // Jaga agar heartbeat worker tetap online selama menunggu salam penutup CS
+    if (Date.now() - lastHeartbeatTime >= 10000 && myIgUserId) {
+      lastHeartbeatTime = Date.now();
+      await syncWorkerAndCheckConflict(activeTicketId);
+    }
+
+    // Periksa berkala (~12 detik) apakah tiket diselesaikan/dilepas manual dari Web Dashboard
+    if (loopCount % 3 === 0) {
+      try {
+        const { data: ticketNow } = await supabase
+          .from('tickets')
+          .select('status, runner_ig_id')
+          .eq('id', activeTicketId)
+          .maybeSingle();
+
+        if (
+          !ticketNow ||
+          !['in_conversation', 'needs_admin'].includes(ticketNow.status) ||
+          (myIgUserId && ticketNow.runner_ig_id && ticketNow.runner_ig_id !== myIgUserId)
+        ) {
+          console.log(`ℹ️ [PENUTUPAN DIHENTIKAN] Status tiket berubah di Web Dashboard, keluar dari mode tunggu.`);
+          return;
+        }
+      } catch { }
+    }
+
     try {
       await scrollChatToBottom(page);
       const tailTexts = await page.evaluate(() => {
@@ -1138,7 +1314,7 @@ async function waitForCsSessionClose(page, closingText, activeTicketId) {
         return nodes
           .map((n) => (n.innerText || '').replace(/\s+/g, ' ').trim())
           .filter(Boolean)
-          .slice(-10);
+          .slice(-20);
       });
 
       // Cari posisi salam penutup kita sendiri, lalu ambil hanya pesan CS yang muncul SETELAHNYA
@@ -1152,59 +1328,75 @@ async function waitForCsSessionClose(page, closingText, activeTicketId) {
           }
         }
         if (idx !== -1) {
-          afterClosing = tailTexts.slice(idx + 1);
+          afterClosing = tailTexts.slice(idx + 1).filter((txt) => {
+            const low = txt.toLowerCase();
+            // Abaikan teks milik kita sendiri atau status UI IG (Seen/Dilihat/Sent)
+            if (low.includes('sudah cukup') || low.includes('tidak ada lagi')) return false;
+            if (/^(seen|delivered|sent|sending|dilihat|terkirim|mengirim)$/i.test(low)) return false;
+            return true;
+          });
         }
       }
 
-      if (afterClosing.length === 0) continue;
+      if (afterClosing.length > 0) {
+        const afterLower = afterClosing.join(' ').toLowerCase();
 
-      const afterLower = afterClosing.join(' ').toLowerCase();
+        // 1. Cek apakah CS sudah mengirimkan salam perpisahan / penutupan sesi resmi
+        if (hasCsGoodbyePhrase(afterLower, true)) {
+          noClosingContinueCount = 0;
+          saveBotState({ noClosingContinueCount });
+          console.log(`🏁 [SESI CS RESMI DITUTUP] CS telah membalas salam penutup (counter tunggu direset ke 0). Menunggu 8 detik agar sesi tertutup sempurna...`);
+          await new Promise((r) => setTimeout(r, 8000));
+          return;
+        }
 
-      // 1. Cek apakah CS sudah mengirimkan salam perpisahan / penutupan sesi resmi
-      const isCsGoodbye =
-        afterLower.includes('terima kasih telah menghubungi') ||
-        afterLower.includes('chat akan kami akhiri') ||
-        afterLower.includes('percakapan kami akhiri') ||
-        afterLower.includes('sesi kami akhiri') ||
-        afterLower.includes('senang dapat membantu') ||
-        afterLower.includes('selamat beraktivitas') ||
-        afterLower.includes('sehat selalu') ||
-        afterLower.includes('terima kasih kembali') ||
-        afterLower.includes('sampai jumpa');
+        // 2. Jika CS menanyakan "apakah ada lagi yang dapat kami bantu?" SETELAH salam penutup kita (maks 1x jawab)
+        const isCsAskingMore =
+          !answeredFollowUp &&
+          (afterLower.includes('ada lagi yang dapat kami bantu') ||
+            afterLower.includes('ada lagi yang bisa kami bantu') ||
+            afterLower.includes('bisa dibantu kembali') ||
+            afterLower.includes('bisa kami bantu kembali'));
 
-      if (isCsGoodbye) {
-        console.log(`🏁 [SESI CS RESMI DITUTUP] CS telah membalas salam penutup. Menunggu 8 detik agar sesi tertutup sempurna...`);
-        await new Promise((r) => setTimeout(r, 8000));
-        return;
-      }
-
-      // 2. Jika CS menanyakan "apakah ada lagi yang dapat kami bantu?" SETELAH salam penutup kita (maks 1x jawab)
-      const isCsAskingMore =
-        !answeredFollowUp &&
-        (afterLower.includes('ada lagi yang dapat kami bantu') ||
-          afterLower.includes('ada lagi yang bisa kami bantu') ||
-          afterLower.includes('bisa dibantu kembali') ||
-          afterLower.includes('bisa kami bantu kembali'));
-
-      if (isCsAskingMore) {
-        answeredFollowUp = true;
-        const followUpMsg = `Sudah tidak ada Kak, sudah cukup. Terima kasih banyak atas bantuannya!`;
-        console.log(`💬 [JAWAB KONFIRMASI CS] CS menanyakan bantuan lain. Menjawab 1x: "${followUpMsg}"`);
-        await sendMessageToDirectThread(page, followUpMsg);
-        await supabase.from('ticket_messages').insert({
-          ticket_id: activeTicketId,
-          direction: 'out',
-          sender: 'ai',
-          body: followUpMsg,
-          ig_mid: `closing_followup_${activeTicketId}_${Date.now()}`,
-        });
+        if (isCsAskingMore) {
+          answeredFollowUp = true;
+          const followUpMsg = `Sudah tidak ada Kak, sudah cukup. Terima kasih banyak atas bantuannya!`;
+          console.log(`💬 [JAWAB KONFIRMASI CS] CS menanyakan bantuan lain. Menjawab 1x: "${followUpMsg}"`);
+          await sendMessageToDirectThread(page, followUpMsg);
+          await supabase.from('ticket_messages').insert({
+            ticket_id: activeTicketId,
+            direction: 'out',
+            sender: 'ai',
+            body: followUpMsg,
+            ig_mid: `closing_followup_${activeTicketId}_${Date.now()}`,
+          });
+        }
       }
     } catch {
       // Abaikan error sementara saat polling penutupan
     }
-  }
 
-  console.log(`⏳ [BATAS TUNGGU PENUTUPAN] Selesai menunggu 90 detik, melanjutkan ke penuntasan tiket.`);
+    const elapsed = Date.now() - startWait;
+    if (elapsed >= maxWaitMs) {
+      if (!mustWaitForClosing) {
+        noClosingContinueCount += 1;
+        saveBotState({ noClosingContinueCount });
+        console.log(
+          `⏳ [BATAS TUNGGU 90s (${noClosingContinueCount}/2)] CS belum mengirim salam penutup, melanjutkan ke tiket berikutnya (maksimal 2x; tiket ke-3 wajib tunggu salam penutup).`
+        );
+        return;
+      }
+
+      if (!loggedMustWait) {
+        loggedMustWait = true;
+        console.log(
+          `\n🛑 [WAJIB TUNGGU SALAM PENUTUP • TIKET KE-3] Sudah melebihi 90 detik tanpa salam penutup CS. Bot WAJIB menunggu sampai CS mengirim salam penutup resmi sebelum lanjut!`
+        );
+      }
+      const waitSec = Math.floor(elapsed / 1000);
+      updateStatusLine(`[${getRunnerLabel()}] ⏳ Tiket ke-3 wajib tunggu salam penutup CS (${waitSec}d)...`);
+    }
+  }
 }
 
 // Cek Pesan Masuk, Ekstrak Nomor Tiket, & Jalankan AI Auto-Reply
@@ -1778,36 +1970,56 @@ async function syncActiveChat(activeTicket) {
         .eq('ticket_id', activeTicket.id)
         .eq('direction', 'out');
 
-      const hasSentClosing = (outMsgs || []).some(
+      const closingMsgRow = (outMsgs || []).find(
         (m) =>
           (m.ig_mid || '').startsWith('closing_') ||
           (m.body || '').toLowerCase().includes('sudah cukup') ||
           (m.body || '').toLowerCase().includes('tidak ada lagi')
       );
+      const hasSentClosing = Boolean(closingMsgRow);
 
-      let closingTextUsed = '';
-      if (!hasSentClosing) {
-        const timeCtx = getWitaTimeContext();
-        const closingText = `Baik Kak, sudah cukup dan tidak ada lagi. Terima kasih banyak atas bantuannya. ${timeCtx.greeting}!`;
-        closingTextUsed = closingText;
-        console.log(`💬 [KIRIM SALAM PENUTUP] Mengirim salam penutup resmi ke Instagram: "${closingText}"`);
-        try {
-          await sendMessageToDirectThread(page, closingText);
-          await supabase.from('ticket_messages').insert({
-            ticket_id: activeTicket.id,
-            direction: 'out',
-            sender: 'ai',
-            body: closingText,
-            ig_mid: `closing_${activeTicket.id}_${Date.now()}`,
-          });
-          console.log(`✓ Salam penutup terkirim ke CS ICONNET.`);
-        } catch (e) {
-          console.warn('⚠️ Gagal mengetikkan salam penutup:', e.message);
+      // Cek apakah CS sudah menutup sesi (misal saat bot sempat mati/off)
+      const ticketAgeForCloseMs = activeTicket.started_at
+        ? Date.now() - new Date(activeTicket.started_at).getTime()
+        : 0;
+      const isAlreadyClosedByCs =
+        !(combinedCsText.toLowerCase().includes('tidak ada jawaban') && ticketAgeForCloseMs < 180000) &&
+        (hasCsGoodbyePhrase(combinedCsText, false) ||
+          (combinedCsText.toLowerCase().includes('terima kasih telah') &&
+            (combinedCsText.toLowerCase().includes('selamat pagi') ||
+              combinedCsText.toLowerCase().includes('selamat siang') ||
+              combinedCsText.toLowerCase().includes('selamat sore') ||
+              combinedCsText.toLowerCase().includes('selamat malam'))));
+
+      if (isAlreadyClosedByCs) {
+        noClosingContinueCount = 0;
+        saveBotState({ noClosingContinueCount });
+        console.log(`🏁 [SESI CS SUDAH DITUTUP] CS sudah mengirim salam penutup resmi (counter tunggu direset ke 0).`);
+      } else {
+        let closingTextUsed = closingMsgRow?.body || '';
+        if (!hasSentClosing) {
+          const timeCtx = getWitaTimeContext();
+          const closingText = `Baik Kak, sudah cukup dan tidak ada lagi. Terima kasih banyak atas bantuannya. ${timeCtx.greeting}!`;
+          closingTextUsed = closingText;
+          console.log(`💬 [KIRIM SALAM PENUTUP] Mengirim salam penutup resmi ke Instagram: "${closingText}"`);
+          try {
+            await sendMessageToDirectThread(page, closingText);
+            await supabase.from('ticket_messages').insert({
+              ticket_id: activeTicket.id,
+              direction: 'out',
+              sender: 'ai',
+              body: closingText,
+              ig_mid: `closing_${activeTicket.id}_${Date.now()}`,
+            });
+            console.log(`✓ Salam penutup terkirim ke CS ICONNET.`);
+          } catch (e) {
+            console.warn('⚠️ Gagal mengetikkan salam penutup:', e.message);
+          }
         }
-      }
 
-      // Tunggu sampai CS membalas salam penutup resmi sebelum memproses tiket antrean berikutnya
-      await waitForCsSessionClose(page, closingTextUsed || 'sudah cukup dan tidak ada lagi', activeTicket.id);
+        // Tunggu sampai CS membalas salam penutup resmi sebelum memproses tiket antrean berikutnya
+        await waitForCsSessionClose(page, closingTextUsed || 'sudah cukup dan tidak ada lagi', activeTicket.id);
+      }
 
       const now = new Date().toISOString();
       await supabase
@@ -1858,16 +2070,17 @@ async function syncActiveChat(activeTicket) {
 
       // Cek apakah sesi chat sudah diakhiri oleh CS
       const isAlreadyClosedByCs =
-        combinedCsText.toLowerCase().includes('chat akan kami akhiri') ||
-        combinedCsText.toLowerCase().includes('percakapan kami akhiri') ||
-        combinedCsText.toLowerCase().includes('sesi kami akhiri') ||
-        (combinedCsText.toLowerCase().includes('terima kasih telah menghubungi') &&
+        hasCsGoodbyePhrase(combinedCsText, false) ||
+        (combinedCsText.toLowerCase().includes('terima kasih telah') &&
           (combinedCsText.toLowerCase().includes('selamat pagi') ||
             combinedCsText.toLowerCase().includes('selamat siang') ||
             combinedCsText.toLowerCase().includes('selamat sore') ||
             combinedCsText.toLowerCase().includes('selamat malam')));
 
-      if (!hasSentAck && !isAlreadyClosedByCs) {
+      if (isAlreadyClosedByCs) {
+        noClosingContinueCount = 0;
+        saveBotState({ noClosingContinueCount });
+      } else if (!hasSentAck) {
         const timeCtx = getWitaTimeContext();
         let replyMsg = `Baik Kak, sudah cukup dan terima kasih atas informasinya. Akan kami koordinasikan ke pelanggan. ${timeCtx.greeting}!`;
         if (directOutcome.type === 'billing') {
@@ -1930,14 +2143,17 @@ async function syncActiveChat(activeTicket) {
       (lowerCombined.includes('chat akan kami akhiri') ||
         lowerCombined.includes('percakapan kami akhiri') ||
         lowerCombined.includes('sesi kami akhiri') ||
-        (lowerCombined.includes('terima kasih telah menghubungi') &&
+        ((lowerCombined.includes('terima kasih telah menghubungi') ||
+          lowerCombined.includes('terima kasih telah mengubungi')) &&
           (lowerCombined.includes('selamat pagi') ||
             lowerCombined.includes('selamat siang') ||
             lowerCombined.includes('selamat sore') ||
             lowerCombined.includes('selamat malam'))));
 
     if (isClosedByCs) {
-      console.log(`\n🏁 [SESI DITUTUP OLEH CS] CS ICONNET telah menutup percakapan.`);
+      noClosingContinueCount = 0;
+      saveBotState({ noClosingContinueCount });
+      console.log(`\n🏁 [SESI DITUTUP OLEH CS] CS ICONNET telah menutup percakapan (counter tunggu direset ke 0).`);
       const finalNow = new Date().toISOString();
       const resolvedNumber =
         (directOutcome && directOutcome.type === 'ticket' ? directOutcome.value : null) ||
@@ -2112,9 +2328,7 @@ async function syncActiveChat(activeTicket) {
 
           if (isClosing) {
             console.log(`🏁 [SESI PENUTUPAN] AI telah menyampaikan salam penutup / merangkum resolusi sesi chat.`);
-            console.log(`⏳ Memberi jeda 40 detik agar CS menutup sesi chat sebelum memproses tiket antrean berikutnya...`);
-
-            await new Promise((r) => setTimeout(r, 40000));
+            await waitForCsSessionClose(page, aiReply.text, activeTicket.id);
 
             const finalNow = new Date().toISOString();
             const isActualTicket = detectedOutcome && /^[A-Z0-9]{8}$/.test(detectedOutcome);
@@ -2627,6 +2841,49 @@ async function checkAndTriggerDailyAttendanceRecap() {
   }
 }
 
+// Pastikan tiket yang sedang berjalan (misal setelah device restart/nyala lagi) benar-benar sudah mengirim pesan pembuka
+async function ensureOpeningMessageSent(activeTicket) {
+  try {
+    const { data: existingOut } = await supabase
+      .from('ticket_messages')
+      .select('id')
+      .eq('ticket_id', activeTicket.id)
+      .eq('direction', 'out')
+      .limit(1);
+
+    if (existingOut && existingOut.length > 0) {
+      return false; // Sudah pernah dikirim, lanjutkan sinkronisasi chat biasa
+    }
+
+    // Cek juga di DM Instagram apakah pesan pembuka sebenarnya sudah terkirim sebelum database sempat mencatat
+    const page = await getDirectThreadPage();
+    const alreadyInIg = await page.evaluate((custId) => {
+      if (!custId) return false;
+      const nodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
+        .filter((n) => !n.querySelector('div[dir="auto"], span[dir="auto"]'))
+        .slice(-20);
+      return nodes.some((n) => (n.innerText || '').includes(custId));
+    }, activeTicket.customer_id);
+
+    if (alreadyInIg) {
+      await supabase.from('ticket_messages').insert({
+        ticket_id: activeTicket.id,
+        direction: 'out',
+        sender: 'admin',
+        body: buildFirstMessage(activeTicket),
+      });
+      return false;
+    }
+
+    logEvent(`\n🔄 [RESUME TIKET] Bot kembali online! Melanjutkan tiket "${activeTicket.name}" dengan mengirim pesan pembuka...`);
+    await dispatchTicket(activeTicket);
+    return true;
+  } catch (err) {
+    console.warn('⚠️ Gagal memeriksa status pesan pembuka saat resume:', err.message);
+    return false;
+  }
+}
+
 // Loop Utama Bot
 async function startBotLoop() {
   console.log('=======================================================');
@@ -2636,7 +2893,8 @@ async function startBotLoop() {
   console.log(`[INFO] Hostname     : ${os.hostname()}`);
   console.log(`[INFO] Supabase URL : ${supabaseUrl}`);
   console.log(`[INFO] Profil Chrome: ${getProfileDir()}`);
-  console.log(`[INFO] Lokasi Chrome: ${chromePath}\n`);
+  console.log(`[INFO] Lokasi Chrome: ${chromePath}`);
+  console.log(`[INFO] Aturan Tunggu: ${noClosingContinueCount >= 2 ? 'TIKET BERIKUTNYA WAJIB TUNGGU SALAM PENUTUP' : `Toleransi lanjut >90d (${noClosingContinueCount}/2)`}\n`);
 
   await ensureAuthenticated();
 
@@ -2658,6 +2916,21 @@ async function startBotLoop() {
   console.log('[INFO] Bot siap memantau antrean & balasan AI (Mode Multi-Bot Aktif)...\n');
 
   let isChecking = false;
+  let isHeartbeatRunning = false;
+  let resumedAnnouncedTicketId = null;
+
+  // Heartbeat independen agar status bot tetap Online di Web walau sedang menunggu CS / proses panjang
+  setInterval(async () => {
+    if (isHeartbeatRunning || !myIgUserId || lastConflictLog) return;
+    if (Date.now() - lastHeartbeatTime < 12000) return;
+    isHeartbeatRunning = true;
+    try {
+      lastHeartbeatTime = Date.now();
+      await syncWorkerAndCheckConflict(currentActiveTicketId);
+    } catch { } finally {
+      isHeartbeatRunning = false;
+    }
+  }, 12000);
 
   const runCycle = async () => {
     if (isChecking) return;
@@ -2715,11 +2988,28 @@ async function startBotLoop() {
       const activeTicket = await findMyActiveTicket();
 
       if (activeTicket) {
+        const wasIdle = currentActiveTicketId !== activeTicket.id;
         currentActiveTicketId = activeTicket.id;
+
+        if (wasIdle) {
+          lastHeartbeatTime = Date.now();
+          await syncWorkerAndCheckConflict(activeTicket.id);
+          if (resumedAnnouncedTicketId !== activeTicket.id) {
+            resumedAnnouncedTicketId = activeTicket.id;
+            logEvent(`\n🔄 [MELANJUTKAN TIKET AKTIF] Tiket "${activeTicket.name}" (ID: ${activeTicket.customer_id}) dilanjutkan otomatis.`);
+          }
+        }
+
+        const dispatchedJustNow = await ensureOpeningMessageSent(activeTicket);
+        if (dispatchedJustNow) {
+          return;
+        }
+
         updateStatusLine(`[${getRunnerLabel()}] Tiket aktif: "${activeTicket.name}" | Memeriksa chat...`);
         await syncActiveChat(activeTicket);
       } else {
         currentActiveTicketId = null;
+        resumedAnnouncedTicketId = null;
         lastReportedChatSig = '';
 
         // 2. Tidak ada tiket aktif milik bot ini -> klaim atomik antrean berikutnya
@@ -2728,6 +3018,7 @@ async function startBotLoop() {
         if (claimedTicket) {
           currentActiveTicketId = claimedTicket.id;
           clearStatusLine();
+          lastHeartbeatTime = Date.now();
           await syncWorkerAndCheckConflict(claimedTicket.id);
           await dispatchTicket(claimedTicket);
         } else {
@@ -2745,8 +3036,11 @@ async function startBotLoop() {
   setInterval(runCycle, 4000);
 }
 
+let isCleaningUp = false;
 const cleanup = async () => {
-  console.log('\n🛑 Menutup bot dan melepas kunci akun...');
+  if (isCleaningUp) return;
+  isCleaningUp = true;
+  console.log('\n🛑 Menutup bot dan menandai worker offline...');
   try {
     await setWorkerOffline();
   } catch { }
@@ -2758,6 +3052,8 @@ const cleanup = async () => {
 
 process.on('SIGINT', cleanup);
 process.on('SIGTERM', cleanup);
+process.on('SIGHUP', cleanup);
+process.on('SIGBREAK', cleanup);
 
 startBotLoop().catch((err) => {
   console.error('Fatal bot error:', err);
