@@ -1,4 +1,5 @@
 @echo off
+if exist "%~dp02_MULAI_PIKET.bat.pending" ( move /y "%~dp02_MULAI_PIKET.bat.pending" "%~dp02_MULAI_PIKET.bat" >nul 2>nul && "%~f0" %* )
 title 2. Menjalankan Bot Piket ICONNET
 color 0B
 cls
@@ -18,18 +19,54 @@ if not exist "node_modules\@supabase\supabase-js" (
     call npm install --omit=dev
 )
 
+set "BOT_PROFILE="
+set "BOT_DISPLAY=Utama"
+if not "%~1"=="" (
+    set "BOT_PROFILE=%~1"
+    set "BOT_PROFILE=%BOT_PROFILE:--profile=%"
+    if "%BOT_PROFILE:~0,1%"=="=" set "BOT_PROFILE=%BOT_PROFILE:~1%"
+    set "BOT_PROFILE=%BOT_PROFILE:~0,40%"
+)
+
+if exist "profiles.mjs" (
+    echo.
+    set "BOT_SEL_ENV=%TEMP%\bot_sel_%RANDOM%_%RANDOM%.cmd"
+    if defined BOT_PROFILE (
+        node profiles.mjs select-bot --current="%BOT_PROFILE%" --out="%BOT_SEL_ENV%"
+    ) else (
+        node profiles.mjs select-bot --out="%BOT_SEL_ENV%"
+    )
+    if errorlevel 1 (
+        if exist "%BOT_SEL_ENV%" del /q "%BOT_SEL_ENV%" >nul 2>nul
+        echo.
+        pause
+        exit /b 1
+    )
+    if exist "%BOT_SEL_ENV%" (
+        call "%BOT_SEL_ENV%"
+        del /q "%BOT_SEL_ENV%" >nul 2>nul
+    )
+) else (
+    set "BOT_PROFILE=default"
+    set "BOT_DISPLAY=Utama"
+)
+
+if not defined BOT_PROFILE set "BOT_PROFILE=default"
+title Bot Piket ICONNET - [%BOT_DISPLAY%]
+
 :RUN_BOT
 echo.
+echo [PROFIL AKTIF] %BOT_DISPLAY% ^(slot: %BOT_PROFILE%^)
 echo Memeriksa pembaruan bot otomatis...
 node updater.mjs
 echo.
 echo Menjalankan bot runner...
-node runner.mjs
+node runner.mjs --profile="%BOT_PROFILE%"
 
 if %errorlevel% equ 42 (
     echo.
     echo ========================================================
-    echo [UPDATE] Memuat ulang bot dengan versi terbaru...
+    echo [UPDATE] Memuat ulang bot [%BOT_DISPLAY%] dengan versi terbaru...
     echo ========================================================
     timeout /t 2 >nul
     cls

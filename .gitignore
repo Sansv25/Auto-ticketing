@@ -8,10 +8,15 @@ node_modules/
 
 # Sesi Login Chrome & Token Pengguna (Wajib diabaikan agar tidak bocor)
 .chrome_profile/
+.chrome_profiles/
 .chrome_instagram_profile/
 .session.json
 .bot_id
 .bot_state.json
+.bot_lock.json
+*.tmp
+2_MULAI_PIKET.bat.pending
+.updater.lock
 
 # File Sementara & Versi Lokal
 .version

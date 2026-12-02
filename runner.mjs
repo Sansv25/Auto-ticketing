@@ -12,10 +12,19 @@ import readline from 'readline';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { checkForUpdates } from './updater.mjs';
+import {
+  resolveSelectedProfileName,
+  getProfileDir as resolveProfileDir,
+  getProfileBotId,
+  acquireProfileLock,
+  releaseProfileLock,
+  saveProfileIgInfo,
+} from './profiles.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let lastUpdateCheckTime = Date.now();
+const SELECTED_PROFILE = resolveSelectedProfileName();
 
 // Auto-Deteksi Lokasi Google Chrome di Komputer Pengguna
 function findChromeExecutable() {
@@ -36,46 +45,12 @@ const chromePath = findChromeExecutable();
 const DIRECT_THREAD_URL = 'https://www.instagram.com/direct/t/17848314279030884/';
 
 function getProfileDir() {
-  // 1. Cek folder profil portabel di dalam folder bot ini (.chrome_profile)
-  const portableProfile = path.resolve(__dirname, '.chrome_profile');
-  if (fs.existsSync(portableProfile)) {
-    return portableProfile;
-  }
-  // 2. Cek path eksternal lama jika ada
-  const externalProfile = 'D:\\otomasi\\Auto tiket\\.chrome_instagram_profile';
-  if (fs.existsSync(externalProfile)) {
-    return externalProfile;
-  }
-  // 3. Cek folder profil di level parent
-  const localProfile = path.resolve(__dirname, '..', '.chrome_instagram_profile');
-  if (fs.existsSync(localProfile)) {
-    return localProfile;
-  }
-  // Default: gunakan folder portabel
-  return portableProfile;
+  return resolveProfileDir(SELECTED_PROFILE, __dirname);
 }
 
-// Identitas Unik Bot Per Device/Folder (Persisten agar restart pakai bot_id yang sama)
+// Identitas Unik Bot Per Profil Akun (Persisten agar tiap akun/window punya bot_id sendiri)
 function getBotId() {
-  const botIdFile = path.resolve(__dirname, '.bot_id');
-  try {
-    if (fs.existsSync(botIdFile)) {
-      const saved = fs.readFileSync(botIdFile, 'utf-8').trim();
-      if (saved) return saved;
-    }
-  } catch { }
-
-  const cleanHost = (os.hostname() || 'pc')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 20);
-  const rand = Math.random().toString(36).slice(2, 8);
-  const newId = `bot_${cleanHost || 'pc'}_${rand}`;
-  try {
-    fs.writeFileSync(botIdFile, newId, 'utf-8');
-  } catch { }
-  return newId;
+  return getProfileBotId(getProfileDir(), SELECTED_PROFILE, __dirname);
 }
 
 const MY_BOT_ID = getBotId();
@@ -160,6 +135,11 @@ async function detectInstagramIdentity(page) {
         }
       } catch { }
     }
+
+    saveProfileIgInfo(getProfileDir(), {
+      igUserId: myIgUserId,
+      igUsername: myIgUsername,
+    });
 
     return { loggedIn: true, igUserId: myIgUserId, igUsername: myIgUsername };
   } catch {
@@ -680,11 +660,29 @@ async function ensureAuthenticated() {
 
   const sessionFile = path.resolve(__dirname, '.session.json');
 
+  const writeSessionSafe = (sess, email) => {
+    const tmpFile = `${sessionFile}.${process.pid}.tmp`;
+    fs.writeFileSync(
+      tmpFile,
+      JSON.stringify(
+        {
+          access_token: sess.access_token,
+          refresh_token: sess.refresh_token,
+          user: email,
+        },
+        null,
+        2
+      )
+    );
+    fs.renameSync(tmpFile, sessionFile);
+  };
+
   if (fs.existsSync(sessionFile)) {
     try {
-      const sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
+      let sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
       if (sessionData?.refresh_token) {
         for (let attempt = 1; attempt <= 5; attempt++) {
+          sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
           const { data, error } = await supabase.auth.setSession({
             access_token: sessionData.access_token,
             refresh_token: sessionData.refresh_token,
@@ -702,22 +700,29 @@ async function ensureAuthenticated() {
           });
           if (!refErr && refData?.user && refData?.session) {
             myUserEmail = refData.user.email;
-            fs.writeFileSync(
-              sessionFile,
-              JSON.stringify(
-                {
-                  access_token: refData.session.access_token,
-                  refresh_token: refData.session.refresh_token,
-                  user: refData.user.email,
-                },
-                null,
-                2
-              )
-            );
+            writeSessionSafe(refData.session, refData.user.email);
             console.log(`[AUTH] Sesi diperbarui otomatis setelah restart untuk: ${refData.user.email}`);
             await syncRemoteConfig();
             return;
           }
+
+          // Jika window bot lain baru saja memperbarui .session.json pada detik yang sama, pakai token baru tersebut
+          try {
+            await new Promise((r) => setTimeout(r, 400));
+            const latestData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
+            if (latestData?.refresh_token && latestData.refresh_token !== sessionData.refresh_token) {
+              const { data: syncData, error: syncErr } = await supabase.auth.setSession({
+                access_token: latestData.access_token,
+                refresh_token: latestData.refresh_token,
+              });
+              if (!syncErr && syncData?.user) {
+                myUserEmail = syncData.user.email;
+                console.log(`[AUTH] Sesi tersinkron dari jendela bot aktif: ${syncData.user.email}`);
+                await syncRemoteConfig();
+                return;
+              }
+            }
+          } catch { }
 
           const errMsg = (refErr?.message || error?.message || '').toLowerCase();
           const isTransientNetwork =
@@ -2350,7 +2355,7 @@ async function syncActiveChat(activeTicket) {
   }
 }
 
-// Verifikasi & Refresh Sesi Supabase Berkala
+// Verifikasi & Refresh Sesi Supabase Berkala (aman untuk multi-window yang berbagi .session.json)
 async function checkAndRefreshSession() {
   if (serviceRoleKey) return true;
 
@@ -2370,16 +2375,42 @@ async function checkAndRefreshSession() {
     const fileData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
     if (!fileData?.refresh_token) return false;
 
+    // Jika window bot lain sudah me-refresh token terlebih dahulu, cukup muat ulang dari .session.json
+    if (fileData.access_token && (!session || fileData.access_token !== session.access_token)) {
+      const { data: synced, error: syncErr } = await supabase.auth.setSession({
+        access_token: fileData.access_token,
+        refresh_token: fileData.refresh_token,
+      });
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!syncErr && synced?.session?.expires_at && synced.session.expires_at - nowSec > 60) {
+        return true;
+      }
+    }
+
     const { data, error } = await supabase.auth.refreshSession({
       refresh_token: fileData.refresh_token,
     });
 
     if (error || !data?.session) {
+      // Cek lagi apakah jendela lain baru saja menulis token baru saat kita memanggil refreshSession
+      try {
+        const latestData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
+        if (latestData?.refresh_token && latestData.refresh_token !== fileData.refresh_token) {
+          const { data: retrySynced, error: retryErr } = await supabase.auth.setSession({
+            access_token: latestData.access_token,
+            refresh_token: latestData.refresh_token,
+          });
+          if (!retryErr && retrySynced?.session) {
+            return true;
+          }
+        }
+      } catch { }
       return false;
     }
 
+    const tmpFile = `${sessionFile}.${process.pid}.tmp`;
     fs.writeFileSync(
-      sessionFile,
+      tmpFile,
       JSON.stringify(
         {
           access_token: data.session.access_token,
@@ -2390,13 +2421,14 @@ async function checkAndRefreshSession() {
         2
       )
     );
+    fs.renameSync(tmpFile, sessionFile);
     return true;
   } catch {
     return false;
   }
 }
 
-// Cek Bentrok Akun (Opsi A: Akun IG + Email Petugas) & Kirim Heartbeat Multi-Bot
+// Cek Bentrok Akun Instagram & Kirim Heartbeat Multi-Bot (1 email petugas boleh jalankan >1 akun IG berbeda)
 let lastHeartbeatTime = 0;
 let currentActiveTicketId = null;
 
@@ -2429,7 +2461,8 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
       return { ok: false, reason: 'no_ig_login' };
     }
 
-    // 1. Cek apakah ada worker LAIN yang masih online (< 45 detik terakhir) memakai Akun IG atau Email Petugas yang SAMA
+    // 1. Cek apakah ada worker LAIN yang masih online (< 45 detik terakhir) memakai Akun IG yang SAMA
+    //    (1 email petugas diperbolehkan menjalankan lebih dari 1 akun IG berbeda secara paralel)
     const thresholdIso = new Date(Date.now() - 45000).toISOString();
     const { data: activeOthers, error: checkErr } = await supabase
       .from('bot_workers')
@@ -2452,11 +2485,8 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
 
     const others = activeOthers || [];
     const igConflict = others.find((w) => w.ig_user_id === myIgUserId);
-    const emailConflict = others.find(
-      (w) => (w.user_email || '').toLowerCase() === myUserEmail.toLowerCase()
-    );
 
-    if (igConflict || emailConflict) {
+    if (igConflict) {
       // Tandai diri sendiri paused agar tidak mengambil tiket
       try {
         await supabase.from('bot_workers').upsert({
@@ -2471,19 +2501,14 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
         });
       } catch { }
 
-      let conflictMsg = '';
-      if (igConflict) {
-        const igLabel = myIgUsername ? `@${myIgUsername}` : `ID ${myIgUserId}`;
-        conflictMsg = `⛔ [BENTROK AKUN INSTAGRAM] Akun IG ${igLabel} sedang aktif dipakai oleh device "${igConflict.hostname}" (${igConflict.user_email}). Login akun IG lain atau tutup bot di device tersebut!`;
-      } else if (emailConflict) {
-        conflictMsg = `⛔ [BENTROK AKUN PETUGAS] Akun "${myUserEmail}" sedang aktif menjalankan bot di device "${emailConflict.hostname}". Tutup bot lama atau login dengan akun petugas lain!`;
-      }
+      const igLabel = myIgUsername ? `@${myIgUsername}` : `ID ${myIgUserId}`;
+      const conflictMsg = `⛔ [BENTROK AKUN INSTAGRAM] Akun IG ${igLabel} sedang aktif dipakai oleh device "${igConflict.hostname}" (${igConflict.user_email}). Gunakan akun IG lain atau tutup bot di device tersebut!`;
 
       if (conflictMsg !== lastConflictLog) {
         lastConflictLog = conflictMsg;
         logEvent(`\n${conflictMsg}`);
       }
-      updateStatusLine('⏸️ Bot dijeda otomatis karena bentrok akun aktif di device lain. Menunggu akun dilepas...');
+      updateStatusLine('⏸️ Bot dijeda otomatis karena akun IG aktif di jendela/device lain. Menunggu akun dilepas...');
       return { ok: false, reason: 'conflict' };
     }
 
@@ -2873,13 +2898,25 @@ async function ensureOpeningMessageSent(activeTicket) {
 
 // Loop Utama Bot
 async function startBotLoop() {
+  const profileDir = getProfileDir();
+  const lockRes = acquireProfileLock(profileDir, {
+    profile: SELECTED_PROFILE,
+    botId: MY_BOT_ID,
+  });
+  if (!lockRes.ok) {
+    console.error(`\n⛔ [PROFIL SEDANG AKTIF] Profil "${SELECTED_PROFILE}" sudah berjalan di jendela lain (PID ${lockRes.lock?.pid}).`);
+    console.error('   Pilih profil akun lain atau tutup jendela bot lama terlebih dahulu.');
+    process.exit(1);
+  }
+
   console.log('=======================================================');
   console.log('   ICONNET AUTO-TICKET BOT RUNNER (MULTI-DEVICE POOL)  ');
   console.log('=======================================================');
   console.log(`[INFO] Bot ID       : ${MY_BOT_ID}`);
+  console.log(`[INFO] Slot Profil  : ${SELECTED_PROFILE}`);
   console.log(`[INFO] Hostname     : ${os.hostname()}`);
   console.log(`[INFO] Supabase URL : ${supabaseUrl}`);
-  console.log(`[INFO] Profil Chrome: ${getProfileDir()}`);
+  console.log(`[INFO] Profil Chrome: ${profileDir}`);
   console.log(`[INFO] Lokasi Chrome: ${chromePath}`);
   console.log(`[INFO] Aturan Tunggu: WAJIB menunggu salam penutup resmi CS (peringatan >5 menit jika belum ditutup)\n`);
 
@@ -2946,6 +2983,7 @@ async function startBotLoop() {
           if (updateRes?.updated) {
             logEvent('\n🚀 [UPDATE] Bot telah diperbarui ke versi terbaru dari GitHub! Memuat ulang bot...');
             await new Promise((r) => setTimeout(r, 2000));
+            releaseProfileLock(getProfileDir());
             process.exit(42);
           }
         } catch { }
@@ -3034,15 +3072,20 @@ const cleanup = async () => {
   if (persistentBrowser) {
     try { await persistentBrowser.close(); } catch { }
   }
+  releaseProfileLock(getProfileDir());
   process.exit(0);
 };
 
+process.on('exit', () => {
+  releaseProfileLock(getProfileDir());
+});
 process.on('SIGINT', cleanup);
 process.on('SIGTERM', cleanup);
 process.on('SIGHUP', cleanup);
 process.on('SIGBREAK', cleanup);
 
 startBotLoop().catch((err) => {
+  releaseProfileLock(getProfileDir());
   console.error('Fatal bot error:', err);
   process.exit(1);
 });
