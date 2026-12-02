@@ -1232,9 +1232,516 @@ function hasCsGoodbyePhrase(text, allowStandaloneGreeting = false) {
   return false;
 }
 
+const IGNORED_CHAT_KEYWORDS = new Set([
+  'iconnet.here',
+  'mitraiconnet.balinusra',
+  'Primary',
+  'General',
+  'Requests',
+  'Seen',
+  'Delivered',
+  'Sent',
+  'Sending...',
+  'Dashboard',
+  'Active now',
+  'Details',
+  'Info',
+  'WhatsApp',
+  'Also from Meta',
+  'Auto-detected outcome',
+  'Auto-detected',
+  'Outcome',
+  'Your note',
+  'New messages',
+  'New Messages',
+  'new messages',
+  'Pesan baru',
+  'Pesan Baru',
+  'Unread messages',
+  'Pesan belum dibaca',
+  'Nomor telepon',
+  'Nomor Telepon',
+  'Phone number',
+  'Phone Number',
+  'Pesan WhatsApp',
+  'Pesan Whatsapp',
+  'Panggilan WhatsApp',
+  'Panggilan Whatsapp',
+  'Kirim pesan WhatsApp',
+  'Today',
+  'Yesterday',
+  'Hari ini',
+  'Kemarin',
+  'Dilihat',
+  'Terkirim',
+]);
+
+async function scrapeRawThreadMessages(page) {
+  return await page.evaluate(() => {
+    const isInsideIgnoredContainer = (el) => {
+      if (
+        el.closest('[role="textbox"], [aria-label="Message"], [aria-label="Pesan"], form')
+      ) {
+        return true;
+      }
+
+      if (
+        el.closest('a[href*="whatsapp.com"], a[href*="wa.me"]') ||
+        el.closest('[aria-label*="WhatsApp" i]')
+      ) {
+        return true;
+      }
+
+      let cardCheck = el.parentElement;
+      for (let step = 0; step < 6 && cardCheck && cardCheck !== document.body; step++) {
+        if (cardCheck.querySelector && cardCheck.querySelector('a[href*="whatsapp.com"], a[href*="wa.me"]')) {
+          return true;
+        }
+        cardCheck = cardCheck.parentElement;
+      }
+
+      let p = el.parentElement;
+      while (p && p !== document.body) {
+        const tag = p.tagName;
+        if (tag === 'NAV' || tag === 'ASIDE') return true;
+        const role = p.getAttribute('role');
+        if (role === 'complementary' || role === 'navigation') return true;
+        const ariaLabel = p.getAttribute('aria-label');
+        if (
+          ariaLabel &&
+          (ariaLabel === 'Details' ||
+            ariaLabel === 'Rincian' ||
+            ariaLabel === 'Info' ||
+            ariaLabel === 'Thread details')
+        ) {
+          return true;
+        }
+        p = p.parentElement;
+      }
+      return false;
+    };
+
+    const ignored = new Set([
+      'Home',
+      'Search',
+      'Explore',
+      'Reels',
+      'Messages',
+      'Notifications',
+      'Create',
+      'Profile',
+      'More',
+      'Threads',
+      'Phone number',
+      'Phone Number',
+      'Nomor telepon',
+      'Nomor Telepon',
+      'Pesan WhatsApp',
+      'Pesan Whatsapp',
+      'Panggilan WhatsApp',
+      'Panggilan Whatsapp',
+      'Kirim pesan WhatsApp',
+      'New messages',
+      'New Messages',
+      'new messages',
+      'Pesan baru',
+      'Pesan Baru',
+      'Unread messages',
+      'Pesan belum dibaca',
+      'Today',
+      'Yesterday',
+      'Hari ini',
+      'Kemarin',
+      'Seen',
+      'Delivered',
+      'Sent',
+      'Sending...',
+      'Dilihat',
+      'Terkirim',
+    ]);
+
+    function isTimestampOrMeta(t) {
+      if (!t) return true;
+      const s = t
+        .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+        .replace(/[\s\u202F\u00A0]+/g, ' ')
+        .trim();
+      if (!s) return true;
+      if (/^\d+$/.test(s)) return true;
+      if (/^\d+[smhdwy]$/i.test(s)) return true;
+      if (/^\+?\d[\d\s\-()]{6,22}$/.test(s)) return true;
+      if (/^\d{1,2}[:.]\d{2}(\s*(?:am|pm|wib|wita|wit))?$/i.test(s)) return true;
+      if (/^(today|yesterday|hari ini|kemarin|\w+,\s*\d+\s*\w+|\d+\s*\w+(\s*\d{4})?)[,\s]+(\d{1,2}[:.]\d{2}(\s*(?:am|pm|wib|wita|wit))?)$/i.test(s)) return true;
+      if (/^(seen|delivered|sent|sending|dilihat|terkirim|mengirim)[\s.]*$/i.test(s)) return true;
+      if (/^dilihat\s*(oleh|pukul|\d)/i.test(s)) return true;
+      if (/^seen\s*(by|\d)/i.test(s)) return true;
+
+      const low = s.toLowerCase();
+      if (
+        low.includes('auto-detected outcome') ||
+        low.includes('identified a lead') ||
+        low.includes('labelled the chat') ||
+        low.includes('labeled the chat') ||
+        low.includes('mengidentifikasi prospek') ||
+        low.includes('melabeli obrolan') ||
+        low === 'learn more' ||
+        low === 'pelajari selengkapnya' ||
+        low.includes('you sent an attachment') ||
+        low.includes('anda mengirim lampiran') ||
+        low.includes('unsent a message') ||
+        low.includes('batal mengirim pesan') ||
+        low.includes('missed call') ||
+        low.includes('panggilan tak terjawab') ||
+        low.includes('call ended') ||
+        low.includes('panggilan berakhir') ||
+        low.includes('pesan whatsapp') ||
+        low.includes('panggilan whatsapp') ||
+        low.includes('whatsapp message') ||
+        low.includes('whatsapp call') ||
+        low === 'nomor telepon' ||
+        low === 'phone number'
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    const inputBox = document.querySelector(
+      'div[role="textbox"][contenteditable="true"], div[aria-label="Message"], div[aria-label="Pesan"]'
+    );
+    const chatBounds = inputBox ? inputBox.getBoundingClientRect() : null;
+
+    function detectDirection(el) {
+      let isBlue = false;
+      let isNeutralBubble = false;
+      let c = el;
+      for (let i = 0; i < 6 && c && c !== document.body; i++) {
+        const bg = window.getComputedStyle(c).backgroundColor;
+        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+          const rgb = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          if (rgb) {
+            const r = parseInt(rgb[1], 10);
+            const g = parseInt(rgb[2], 10);
+            const b = parseInt(rgb[3], 10);
+            if ((b > 140 && b > r + 20) || (b > 180 && g < 200) || (r > 120 && b > 200 && g < 150)) {
+              isBlue = true;
+              break;
+            }
+            if (Math.abs(r - g) < 25 && Math.abs(g - b) < 25) {
+              isNeutralBubble = true;
+            }
+          }
+        }
+        c = c.parentElement;
+      }
+      if (isBlue) return 'out';
+
+      let hasAvatarNearLeft = false;
+      let rowAncestor = el;
+      for (let i = 0; i < 8 && rowAncestor && rowAncestor !== document.body; i++) {
+        if (rowAncestor.querySelector && rowAncestor.querySelector('img[alt*="iconnet" i], img[alt*="profile" i], img[src*="cdninstagram"]')) {
+          hasAvatarNearLeft = true;
+          break;
+        }
+        rowAncestor = rowAncestor.parentElement;
+      }
+      if (hasAvatarNearLeft) return 'in';
+
+      const textLen = (el.innerText || '').trim().length;
+
+      const selfStyle = window.getComputedStyle(el);
+      const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
+      const isCenteredText = selfStyle.textAlign === 'center' || parentStyle?.textAlign === 'center';
+      if (!isNeutralBubble && isCenteredText && textLen < 70) {
+        return 'ignore';
+      }
+
+      if (chatBounds && chatBounds.width > 0) {
+        const r = el.getBoundingClientRect();
+        const chatLeft = chatBounds.left;
+        const chatRight = chatBounds.left + chatBounds.width;
+        const distFromLeft = r.left - chatLeft;
+        const distFromRight = chatRight - r.right;
+
+        const chatMid = chatLeft + (chatBounds.width / 2);
+        const bubbleCenter = (r.left + r.right) / 2;
+        if (!isNeutralBubble && textLen < 70 && Math.abs(bubbleCenter - chatMid) < 35 && distFromLeft > 80 && distFromRight > 80) {
+          return 'ignore';
+        }
+
+        if (distFromRight < 90 && distFromLeft > 120) {
+          return 'out';
+        }
+
+        if (distFromLeft < 150) {
+          return 'in';
+        }
+
+        if (distFromLeft < distFromRight) {
+          return 'in';
+        } else {
+          return 'out';
+        }
+      }
+
+      let isFlexEnd = false;
+      let isFlexStart = false;
+      let cp = el.parentElement;
+      for (let i = 0; i < 6 && cp && cp !== document.body; i++) {
+        const style = window.getComputedStyle(cp);
+        const jc = style.justifyContent;
+        const as = style.alignSelf;
+        if (jc === 'flex-end' || jc === 'end' || as === 'flex-end') {
+          isFlexEnd = true;
+        }
+        if (jc === 'flex-start' || jc === 'start' || as === 'flex-start') {
+          isFlexStart = true;
+        }
+        cp = cp.parentElement;
+      }
+      if (isFlexEnd && !isFlexStart) return 'out';
+
+      return 'in';
+    }
+
+    const allNodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
+    const leafNodes = allNodes.filter((n) => {
+      if (isInsideIgnoredContainer(n)) return false;
+      if (n.querySelector('div[dir="auto"], span[dir="auto"]')) return false;
+      return true;
+    });
+
+    const items = [];
+    for (const n of leafNodes) {
+      const text = n.innerText?.replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const lower = text.toLowerCase();
+      if (ignored.has(text) || ignored.has(lower)) continue;
+      if (isTimestampOrMeta(text)) continue;
+
+      const direction = detectDirection(n);
+      if (direction === 'ignore') continue;
+      items.push({ text, direction });
+    }
+
+    return items;
+  });
+}
+
+async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
+  if (!messages || messages.length === 0 || !activeTicket) {
+    return { csBubbles: [], openingMsgIndex: -1 };
+  }
+
+  let openingMsgIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const item = messages[i];
+    const text = item.text;
+    const isOurOpeningReport =
+      item.direction === 'out' &&
+      activeTicket.customer_id &&
+      text.includes(activeTicket.customer_id) &&
+      (text.includes('ID Pelanggan') ||
+        text.includes('Nama Pelanggan') ||
+        text.includes('Keluhan:') ||
+        text.includes('izin melaporkan'));
+    if (isOurOpeningReport) {
+      openingMsgIndex = i;
+      break;
+    }
+  }
+
+  if (openingMsgIndex === -1 && activeTicket.customer_id) {
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].text.includes(activeTicket.customer_id)) {
+        openingMsgIndex = i;
+        break;
+      }
+    }
+  }
+
+  if (openingMsgIndex === -1) {
+    if (activeTicket.started_at && !options.requireOpeningIndex) {
+      openingMsgIndex = 0;
+    } else {
+      return { csBubbles: [], openingMsgIndex: -1 };
+    }
+  }
+
+  const { data: outMsgs } = await supabase
+    .from('ticket_messages')
+    .select('body')
+    .eq('ticket_id', activeTicket.id)
+    .eq('direction', 'out');
+  const outBodies = new Set((outMsgs || []).map((o) => (o.body || '').replace(/\s+/g, ' ').trim()));
+
+  const csBubbles = [];
+  const startIndex =
+    openingMsgIndex === 0 && (!activeTicket.customer_id || !messages[0]?.text.includes(activeTicket.customer_id))
+      ? 0
+      : openingMsgIndex + 1;
+
+  for (let i = startIndex; i < messages.length; i++) {
+    const item = messages[i];
+    const m = item.text?.trim();
+    if (!m) continue;
+
+    const normM = m.replace(/\s+/g, ' ').trim();
+    const lowerPre = normM.toLowerCase();
+
+    if (IGNORED_CHAT_KEYWORDS.has(normM)) continue;
+    if (
+      lowerPre.includes('auto-detected') ||
+      lowerPre.includes('identified a lead') ||
+      lowerPre.includes('labelled the chat') ||
+      lowerPre.includes('labeled the chat') ||
+      lowerPre.includes('mengidentifikasi prospek') ||
+      lowerPre.includes('melabeli obrolan') ||
+      lowerPre.includes('pesan whatsapp') ||
+      lowerPre.includes('panggilan whatsapp') ||
+      lowerPre.includes('whatsapp message') ||
+      lowerPre.includes('whatsapp call') ||
+      lowerPre === 'nomor telepon' ||
+      lowerPre === 'phone number' ||
+      lowerPre === 'learn more' ||
+      lowerPre === 'pelajari selengkapnya'
+    ) {
+      continue;
+    }
+
+    if (/^\+?\d[\d\s\-()]{6,22}$/.test(normM)) {
+      continue;
+    }
+    const cleanDigitsOnly = normM.replace(/\D/g, '');
+    const isMostlyNumeric = cleanDigitsOnly.length >= 7 && normM.replace(/[\d\s\-+()]/g, '').length === 0;
+    if (isMostlyNumeric) {
+      const plnDigits = (activeTicket.pln_id || '').replace(/\D/g, '');
+      const custDigits = (activeTicket.customer_id || '').replace(/\D/g, '');
+      const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
+      const altPhoneDigits = (activeTicket.alt_phone || '').replace(/\D/g, '').slice(-8);
+      if (
+        (plnDigits && (cleanDigitsOnly === plnDigits || plnDigits.includes(cleanDigitsOnly))) ||
+        (custDigits && (cleanDigitsOnly === custDigits || custDigits.includes(cleanDigitsOnly))) ||
+        (ticketPhoneDigits && cleanDigitsOnly.includes(ticketPhoneDigits)) ||
+        (altPhoneDigits && cleanDigitsOnly.includes(altPhoneDigits))
+      ) {
+        continue;
+      }
+    }
+
+    if (item.direction === 'out') {
+      if (options.syncManualOut !== false && !outBodies.has(normM)) {
+        console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
+        await supabase.from('ticket_messages').insert({
+          ticket_id: activeTicket.id,
+          direction: 'out',
+          sender: 'admin',
+          body: m,
+          ig_mid: `from_ig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        });
+        outBodies.add(normM);
+      }
+      continue;
+    }
+
+    if (outBodies.has(normM)) continue;
+    if (
+      (m.includes('ID Pelanggan') && (m.includes('Keluhan:') || m.includes('Nama Pelanggan:'))) ||
+      m.includes('Selamat Pagi/Siang Kak, izin melaporkan')
+    ) {
+      continue;
+    }
+    if (activeTicket.pln_id && m.includes(activeTicket.pln_id) && m.includes('ID PLN')) continue;
+    if (activeTicket.name && m.includes(activeTicket.name) && (m.includes('Keluhan:') || m.includes('Alamat:'))) continue;
+
+    const cleanMDigits = m.replace(/\D/g, '');
+    const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
+    const altPhoneDigits = (activeTicket.alt_phone || '').replace(/\D/g, '').slice(-8);
+
+    if (ticketPhoneDigits && cleanMDigits.length >= 7 && cleanMDigits.includes(ticketPhoneDigits) && m.length < 30) {
+      continue;
+    }
+    if (altPhoneDigits && cleanMDigits.length >= 7 && cleanMDigits.includes(altPhoneDigits) && m.length < 30) {
+      continue;
+    }
+
+    const lowerM = m.toLowerCase();
+    if (
+      lowerM === 'seen' ||
+      lowerM.startsWith('seen ') ||
+      lowerM === 'sent' ||
+      lowerM.startsWith('sent ') ||
+      lowerM === 'delivered' ||
+      lowerM.startsWith('delivered ') ||
+      lowerM === 'active now' ||
+      lowerM.startsWith('active ') ||
+      lowerM.includes('typing...') ||
+      lowerM === 'new messages' ||
+      lowerM === 'new message' ||
+      lowerM === 'pesan baru' ||
+      lowerM === 'unread messages' ||
+      lowerM === 'pesan belum dibaca' ||
+      lowerM === 'nomor telepon' ||
+      lowerM === 'phone number' ||
+      lowerM.includes('pesan whatsapp') ||
+      lowerM.includes('panggilan whatsapp') ||
+      lowerM.includes('whatsapp message') ||
+      lowerM.includes('whatsapp call') ||
+      lowerM === 'today' ||
+      lowerM === 'yesterday' ||
+      lowerM === 'hari ini' ||
+      lowerM === 'kemarin' ||
+      lowerM.includes('auto-detected') ||
+      lowerM.includes('outcome') ||
+      lowerM.startsWith('+55 ') ||
+      lowerM.startsWith('phone number') ||
+      lowerM.includes('business account') ||
+      lowerM.includes('view profile') ||
+      lowerM.includes('suggested')
+    ) {
+      continue;
+    }
+
+    if (csBubbles.length === 0 || csBubbles[csBubbles.length - 1] !== m) {
+      csBubbles.push(m);
+    }
+  }
+
+  return { csBubbles, openingMsgIndex };
+}
+
+async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
+  if (!ticketId || !csBubbles || csBubbles.length === 0) return;
+  const { data: existingInMsgs } = await supabase
+    .from('ticket_messages')
+    .select('body')
+    .eq('ticket_id', ticketId)
+    .eq('direction', 'in');
+
+  const existingNormSet = new Set(
+    (existingInMsgs || []).map((r) => (r.body || '').replace(/\s+/g, ' ').trim())
+  );
+
+  for (const bubble of csBubbles) {
+    const norm = (bubble || '').replace(/\s+/g, ' ').trim();
+    if (!norm || existingNormSet.has(norm)) continue;
+
+    await supabase.from('ticket_messages').insert({
+      ticket_id: ticketId,
+      direction: 'in',
+      sender: 'iconnet',
+      body: bubble,
+    });
+    existingNormSet.add(norm);
+  }
+}
+
 // Pantau sampai CS ICONNET mengirim salam penutup resmi (WAJIB menunggu tanpa batas 90 detik).
 // Jika lebih dari 5 menit CS belum menutup sesi, tampilkan peringatan (UI menandai output merah) sambil tetap menunggu.
-async function waitForCsSessionClose(page, closingText, activeTicketId, closingStartedAtMs = Date.now()) {
+async function waitForCsSessionClose(page, closingText, activeTicket, closingStartedAtMs = Date.now()) {
+  const activeTicketId = typeof activeTicket === 'string' ? activeTicket : activeTicket?.id;
+  const ticketObj = typeof activeTicket === 'object' && activeTicket ? activeTicket : { id: activeTicketId };
+
   console.log(`⏳ [MENUNGGU PENUTUPAN CS] Wajib menunggu sampai CS ICONNET mengirim salam penutup resmi...`);
 
   const startWait = Number.isFinite(closingStartedAtMs) ? closingStartedAtMs : Date.now();
@@ -1276,54 +1783,78 @@ async function waitForCsSessionClose(page, closingText, activeTicketId, closingS
 
     try {
       await scrollChatToBottom(page);
-      const tailTexts = await page.evaluate(() => {
-        const nodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'))
-          .filter((n) => !n.querySelector('div[dir="auto"], span[dir="auto"]'))
-          .filter((n) => !n.closest('[role="textbox"], [aria-label="Message"], [aria-label="Pesan"], form, nav, aside'));
-        return nodes
-          .map((n) => (n.innerText || '').replace(/\s+/g, ' ').trim())
-          .filter(Boolean)
-          .slice(-20);
+      const rawMsgs = await scrapeRawThreadMessages(page);
+
+      // 0. Sinkronkan SELURUH pesan CS dari tiket ini ke database (agar tidak ada chat CS yang terlewat di Web!)
+      const { csBubbles: allTicketCsBubbles } = await extractTicketCsBubbles(rawMsgs, ticketObj, {
+        syncManualOut: true,
+        requireOpeningIndex: true,
       });
+      if (allTicketCsBubbles.length > 0) {
+        await syncIncomingCsBubblesToDb(activeTicketId, allTicketCsBubbles);
+      }
 
       // Cari posisi salam penutup kita sendiri, lalu ambil hanya pesan CS yang muncul SETELAHNYA
       let afterClosing = [];
-      if (closingSnippet) {
+      if (closingSnippet && rawMsgs.length > 0) {
         let idx = -1;
-        for (let i = tailTexts.length - 1; i >= 0; i--) {
-          if (tailTexts[i].toLowerCase().includes(closingSnippet)) {
+        for (let i = rawMsgs.length - 1; i >= 0; i--) {
+          if (rawMsgs[i].text.toLowerCase().includes(closingSnippet)) {
             idx = i;
             break;
           }
         }
         if (idx !== -1) {
-          afterClosing = tailTexts.slice(idx + 1).filter((txt) => {
-            const low = txt.toLowerCase();
-            // Abaikan teks milik kita sendiri atau status UI IG (Seen/Dilihat/Sent)
-            if (low.includes('sudah cukup') || low.includes('tidak ada lagi')) return false;
-            if (/^(seen|delivered|sent|sending|dilihat|terkirim|mengirim)$/i.test(low)) return false;
-            return true;
-          });
+          afterClosing = rawMsgs
+            .slice(idx + 1)
+            .filter((item) => item.direction === 'in')
+            .map((item) => item.text)
+            .filter((txt) => {
+              const low = txt.toLowerCase();
+              if (low.includes('sudah cukup') || low.includes('tidak ada lagi')) return false;
+              if (/^(seen|delivered|sent|sending|dilihat|terkirim|mengirim)$/i.test(low)) return false;
+              return true;
+            });
         }
       }
 
+      // Pastikan pesan masuk setelah closing juga tersinkron walau opening message ter-scroll virtual scroller
       if (afterClosing.length > 0) {
+        await syncIncomingCsBubblesToDb(activeTicketId, afterClosing);
+
         const afterLower = afterClosing.join(' ').toLowerCase();
 
         // 1. Cek apakah CS sudah mengirimkan salam perpisahan / penutupan sesi resmi
         if (hasCsGoodbyePhrase(afterLower, true)) {
           console.log(`🏁 [SESI CS RESMI DITUTUP] CS telah membalas salam penutup. Menunggu 8 detik agar sesi tertutup sempurna...`);
           await new Promise((r) => setTimeout(r, 8000));
+          // Tangkap pesan penutup tambahan jika CS mengirim 2 bubble berurutan saat penutupan
+          try {
+            await scrollChatToBottom(page);
+            const finalRaw = await scrapeRawThreadMessages(page);
+            const { csBubbles: finalBubbles } = await extractTicketCsBubbles(finalRaw, ticketObj, {
+              syncManualOut: false,
+              requireOpeningIndex: true,
+            });
+            await syncIncomingCsBubblesToDb(activeTicketId, finalBubbles);
+          } catch { }
           return;
         }
 
-        // 2. Jika CS menanyakan "apakah ada lagi yang dapat kami bantu?" SETELAH salam penutup kita (maks 1x jawab)
+        // 2. Jika CS menanyakan apakah ada hal lain yang dapat dibantu SETELAH salam penutup kita (maks 1x jawab)
         const isCsAskingMore =
           !answeredFollowUp &&
           (afterLower.includes('ada lagi yang dapat kami bantu') ||
             afterLower.includes('ada lagi yang bisa kami bantu') ||
+            afterLower.includes('ada hal lain yang dapat kami bantu') ||
+            afterLower.includes('ada hal lain yang bisa kami bantu') ||
+            afterLower.includes('hal lain yang dapat kami bantu') ||
+            afterLower.includes('hal lain yang bisa kami bantu') ||
+            afterLower.includes('masih ada yang dapat kami bantu') ||
+            afterLower.includes('masih ada yang bisa kami bantu') ||
             afterLower.includes('bisa dibantu kembali') ||
-            afterLower.includes('bisa kami bantu kembali'));
+            afterLower.includes('bisa kami bantu kembali') ||
+            afterLower.includes('ada pertanyaan lain'));
 
         if (isCsAskingMore) {
           answeredFollowUp = true;
@@ -1372,507 +1903,13 @@ async function syncActiveChat(activeTicket) {
     // 0. Cek dan kirim balasan manual dari Web Dashboard jika ada yang berstatus pending
     await sendPendingOutboundMessages(page, activeTicket);
 
-    const messages = await page.evaluate(() => {
-      // Abaikan sidebar navigasi, panel rincian/info di sebelah kanan, dan dialog
-      const isInsideIgnoredContainer = (el) => {
-        // Abaikan jika el berada di dalam input box pesan / form pengiriman chat
-        if (
-          el.closest('[role="textbox"], [aria-label="Message"], [aria-label="Pesan"], form')
-        ) {
-          return true;
-        }
-
-        // Abaikan jika el berada di dalam tombol / kartu kontak WhatsApp itu sendiri
-        if (
-          el.closest('a[href*="whatsapp.com"], a[href*="wa.me"]') ||
-          el.closest('[aria-label*="WhatsApp" i]')
-        ) {
-          return true;
-        }
-
-        // Abaikan kartu tautan kontak otomatis Instagram (hanya jika ada link WhatsApp nyata)
-        let cardCheck = el.parentElement;
-        for (let step = 0; step < 6 && cardCheck && cardCheck !== document.body; step++) {
-          if (cardCheck.querySelector && cardCheck.querySelector('a[href*="whatsapp.com"], a[href*="wa.me"]')) {
-            return true;
-          }
-          cardCheck = cardCheck.parentElement;
-        }
-
-        let p = el.parentElement;
-        while (p && p !== document.body) {
-          const tag = p.tagName;
-          if (tag === 'NAV' || tag === 'ASIDE') return true;
-          const role = p.getAttribute('role');
-          if (role === 'complementary' || role === 'navigation') return true;
-          const ariaLabel = p.getAttribute('aria-label');
-          if (
-            ariaLabel &&
-            (ariaLabel === 'Details' ||
-              ariaLabel === 'Rincian' ||
-              ariaLabel === 'Info' ||
-              ariaLabel === 'Thread details')
-          ) {
-            return true;
-          }
-          p = p.parentElement;
-        }
-        return false;
-      };
-
-      const ignored = new Set([
-        'Home',
-        'Search',
-        'Explore',
-        'Reels',
-        'Messages',
-        'Notifications',
-        'Create',
-        'Profile',
-        'More',
-        'Threads',
-        'Phone number',
-        'Phone Number',
-        'Nomor telepon',
-        'Nomor Telepon',
-        'Pesan WhatsApp',
-        'Pesan Whatsapp',
-        'Panggilan WhatsApp',
-        'Panggilan Whatsapp',
-        'Kirim pesan WhatsApp',
-        'New messages',
-        'New Messages',
-        'new messages',
-        'Pesan baru',
-        'Pesan Baru',
-        'Unread messages',
-        'Pesan belum dibaca',
-        'Today',
-        'Yesterday',
-        'Hari ini',
-        'Kemarin',
-        'Seen',
-        'Delivered',
-        'Sent',
-        'Sending...',
-        'Dilihat',
-        'Terkirim',
-      ]);
-
-      function isTimestampOrMeta(t) {
-        if (!t) return true;
-        const s = t
-          .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
-          .replace(/[\s\u202F\u00A0]+/g, ' ')
-          .trim();
-        if (!s) return true;
-        // Angka murni, durasi, atau format nomor telepon internasional/lokal tanpa kalimat (mis. +44 1502 878602, +55 300 141 0062, 0819-1598-2414)
-        if (/^\d+$/.test(s)) return true;
-        if (/^\d+[smhdwy]$/i.test(s)) return true;
-        if (/^\+?\d[\d\s\-()]{6,22}$/.test(s)) return true;
-        if (/^\d{1,2}[:.]\d{2}(\s*(?:am|pm|wib|wita|wit))?$/i.test(s)) return true;
-        if (/^(today|yesterday|hari ini|kemarin|\w+,\s*\d+\s*\w+|\d+\s*\w+(\s*\d{4})?)[,\s]+(\d{1,2}[:.]\d{2}(\s*(?:am|pm|wib|wita|wit))?)$/i.test(s)) return true;
-        if (/^(seen|delivered|sent|sending|dilihat|terkirim|mengirim)[\s.]*$/i.test(s)) return true;
-        if (/^dilihat\s*(oleh|pukul|\d)/i.test(s)) return true;
-        if (/^seen\s*(by|\d)/i.test(s)) return true;
-
-        // Notifikasi sistem Meta Business / Instagram (bukan pesan chat manusia)
-        const low = s.toLowerCase();
-        if (
-          low.includes('auto-detected outcome') ||
-          low.includes('identified a lead') ||
-          low.includes('labelled the chat') ||
-          low.includes('labeled the chat') ||
-          low.includes('mengidentifikasi prospek') ||
-          low.includes('melabeli obrolan') ||
-          low === 'learn more' ||
-          low === 'pelajari selengkapnya' ||
-          low.includes('you sent an attachment') ||
-          low.includes('anda mengirim lampiran') ||
-          low.includes('unsent a message') ||
-          low.includes('batal mengirim pesan') ||
-          low.includes('missed call') ||
-          low.includes('panggilan tak terjawab') ||
-          low.includes('call ended') ||
-          low.includes('panggilan berakhir') ||
-          low.includes('pesan whatsapp') ||
-          low.includes('panggilan whatsapp') ||
-          low.includes('whatsapp message') ||
-          low.includes('whatsapp call') ||
-          low === 'nomor telepon' ||
-          low === 'phone number'
-        ) {
-          return true;
-        }
-        return false;
-      }
-
-      const inputBox = document.querySelector(
-        'div[role="textbox"][contenteditable="true"], div[aria-label="Message"], div[aria-label="Pesan"]'
-      );
-      const chatBounds = inputBox ? inputBox.getBoundingClientRect() : null;
-
-      function detectDirection(el) {
-        // 1. Cek warna bubble:
-        // - Pesan KELUAR (outgoing) berwarna biru/ungu khas Instagram (blue/purple)
-        // - Pesan MASUK (incoming) berwarna netral/abu-abu di Light Mode (rgb 239..245) maupun Dark Mode (rgb 38..50)
-        let isBlue = false;
-        let isNeutralBubble = false;
-        let c = el;
-        for (let i = 0; i < 6 && c && c !== document.body; i++) {
-          const bg = window.getComputedStyle(c).backgroundColor;
-          if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
-            const rgb = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-            if (rgb) {
-              const r = parseInt(rgb[1], 10);
-              const g = parseInt(rgb[2], 10);
-              const b = parseInt(rgb[3], 10);
-              // Bubble biru/ungu khas pesan keluar Instagram (outgoing)
-              if ((b > 140 && b > r + 20) || (b > 180 && g < 200) || (r > 120 && b > 200 && g < 150)) {
-                isBlue = true;
-                break;
-              }
-              // Bubble abu-abu netral CS (incoming) - berlaku di Light Mode maupun Dark Mode!
-              if (Math.abs(r - g) < 25 && Math.abs(g - b) < 25) {
-                isNeutralBubble = true;
-              }
-            }
-          }
-          c = c.parentElement;
-        }
-        if (isBlue) return 'out';
-
-        // 2. Cek apakah di baris pesan ada avatar iconnet di sebelah kiri
-        // Di Instagram Web, pesan masuk CS selalu memiliki avatar profil di samping kiri
-        let hasAvatarNearLeft = false;
-        let rowAncestor = el;
-        for (let i = 0; i < 8 && rowAncestor && rowAncestor !== document.body; i++) {
-          if (rowAncestor.querySelector && rowAncestor.querySelector('img[alt*="iconnet" i], img[alt*="profile" i], img[src*="cdninstagram"]')) {
-            hasAvatarNearLeft = true;
-            break;
-          }
-          rowAncestor = rowAncestor.parentElement;
-        }
-        if (hasAvatarNearLeft) return 'in';
-
-        const textLen = (el.innerText || '').trim().length;
-
-        // 3. Deteksi banner sistem terpusat (HANYA teks pendek < 70 karakter tanpa bubble)
-        const selfStyle = window.getComputedStyle(el);
-        const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
-        const isCenteredText = selfStyle.textAlign === 'center' || parentStyle?.textAlign === 'center';
-        if (!isNeutralBubble && isCenteredText && textLen < 70) {
-          return 'ignore';
-        }
-
-        // 4. Deteksi Posisi Geometris Bubble (Kiri = Incoming CS, Kanan = Outgoing Admin)
-        if (chatBounds && chatBounds.width > 0) {
-          const r = el.getBoundingClientRect();
-          const chatLeft = chatBounds.left;
-          const chatRight = chatBounds.left + chatBounds.width;
-          const distFromLeft = r.left - chatLeft;
-          const distFromRight = chatRight - r.right;
-
-          // Banner sistem terpusat: tepat di tengah dan pendek
-          const chatMid = chatLeft + (chatBounds.width / 2);
-          const bubbleCenter = (r.left + r.right) / 2;
-          if (!isNeutralBubble && textLen < 70 && Math.abs(bubbleCenter - chatMid) < 35 && distFromLeft > 80 && distFromRight > 80) {
-            return 'ignore';
-          }
-
-          // Jika menempel ke kanan -> pesan keluar kita
-          if (distFromRight < 90 && distFromLeft > 120) {
-            return 'out';
-          }
-
-          // Jika menempel ke kiri (dekat avatar) -> pesan masuk CS
-          if (distFromLeft < 150) {
-            return 'in';
-          }
-
-          // Fallback perbandingan jarak dari tepi
-          if (distFromLeft < distFromRight) {
-            return 'in';
-          } else {
-            return 'out';
-          }
-        }
-
-        // 5. Fallback Flexbox Ancestor Alignment
-        let isFlexEnd = false;
-        let isFlexStart = false;
-        let cp = el.parentElement;
-        for (let i = 0; i < 6 && cp && cp !== document.body; i++) {
-          const style = window.getComputedStyle(cp);
-          const jc = style.justifyContent;
-          const as = style.alignSelf;
-          if (jc === 'flex-end' || jc === 'end' || as === 'flex-end') {
-            isFlexEnd = true;
-          }
-          if (jc === 'flex-start' || jc === 'start' || as === 'flex-start') {
-            isFlexStart = true;
-          }
-          cp = cp.parentElement;
-        }
-        if (isFlexEnd && !isFlexStart) return 'out';
-
-        return 'in';
-      }
-
-      const allNodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
-      // Ambil leaf nodes yang tidak punya child dir="auto" di dalamnya untuk mencegah duplikasi
-      const leafNodes = allNodes.filter((n) => {
-        if (isInsideIgnoredContainer(n)) return false;
-        if (n.querySelector('div[dir="auto"], span[dir="auto"]')) return false;
-        return true;
-      });
-
-      const items = [];
-      for (const n of leafNodes) {
-        const text = n.innerText?.replace(/\s+/g, ' ').trim();
-        if (!text) continue;
-        const lower = text.toLowerCase();
-        if (ignored.has(text) || ignored.has(lower)) continue;
-        if (isTimestampOrMeta(text)) continue;
-
-        const direction = detectDirection(n);
-        if (direction === 'ignore') continue;
-        items.push({ text, direction });
-      }
-
-      return items;
-    });
-
+    const messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
 
-    // Filter Kata & Label Antarmuka (Abaikan label Meta, status pengiriman, dll.)
-    const ignoredChatKeywords = new Set([
-      'iconnet.here',
-      'mitraiconnet.balinusra',
-      'Primary',
-      'General',
-      'Requests',
-      'Seen',
-      'Delivered',
-      'Sent',
-      'Sending...',
-      'Dashboard',
-      'Active now',
-      'Details',
-      'Info',
-      'WhatsApp',
-      'Also from Meta',
-      'Auto-detected outcome',
-      'Auto-detected',
-      'Outcome',
-      'Your note',
-      'New messages',
-      'New Messages',
-      'new messages',
-      'Pesan baru',
-      'Pesan Baru',
-      'Unread messages',
-      'Pesan belum dibaca',
-      'Nomor telepon',
-      'Nomor Telepon',
-      'Phone number',
-      'Phone Number',
-      'Pesan WhatsApp',
-      'Pesan Whatsapp',
-      'Panggilan WhatsApp',
-      'Panggilan Whatsapp',
-      'Kirim pesan WhatsApp',
-      'Today',
-      'Yesterday',
-      'Hari ini',
-      'Kemarin',
-      'Dilihat',
-      'Terkirim',
-    ]);
-
-    // Cari posisi kemunculan pesan pembuka untuk tiket aktif saat ini di thread chat Instagram
-    let openingMsgIndex = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const item = messages[i];
-      const text = item.text;
-      const isOurOpeningReport =
-        item.direction === 'out' &&
-        text.includes(activeTicket.customer_id) &&
-        (text.includes('ID Pelanggan') ||
-          text.includes('Nama Pelanggan') ||
-          text.includes('Keluhan:') ||
-          text.includes('izin melaporkan'));
-      if (isOurOpeningReport) {
-        openingMsgIndex = i;
-        break;
-      }
-    }
-
-    // Jika format lengkap tidak tampak (misal kepotong karena virtual scroll), cari kemunculan pertama customer_id dari atas
-    if (openingMsgIndex === -1) {
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].text.includes(activeTicket.customer_id)) {
-          openingMsgIndex = i;
-          break;
-        }
-      }
-    }
-
-    // Jika pesan pembuka dengan customer_id tidak tampak (karena virtual scrolling Instagram me-recycle pesan atas),
-    // cek apakah tiket ini sudah pernah di-dispatch (started_at ada): jika ya, ambil pesan di thread
-    if (openingMsgIndex === -1) {
-      if (activeTicket.started_at) {
-        openingMsgIndex = 0;
-      } else {
-        return;
-      }
-    }
-
-    // Ambil seluruh isi pesan keluar (yang dikirim admin atau AI) untuk tiket ini agar tidak salah dikenali sebagai balasan CS
-    const { data: outMsgs } = await supabase
-      .from('ticket_messages')
-      .select('body')
-      .eq('ticket_id', activeTicket.id)
-      .eq('direction', 'out');
-    const outBodies = new Set((outMsgs || []).map((o) => (o.body || '').replace(/\s+/g, ' ').trim()));
-
-    // Kumpulkan seluruh bubble pesan CS yang masuk SETELAH pesan pembuka tiket ini
-    const csBubbles = [];
-    const startIndex = openingMsgIndex === 0 && !messages[0]?.text.includes(activeTicket.customer_id) ? 0 : openingMsgIndex + 1;
-    for (let i = startIndex; i < messages.length; i++) {
-      const item = messages[i];
-      const m = item.text?.trim();
-      if (!m) continue;
-
-      const normM = m.replace(/\s+/g, ' ').trim();
-      const lowerPre = normM.toLowerCase();
-
-      // FILTER UNIVERSAL (BERLAKU UNTUK OUT MAUPUN IN): Buang sampah UI Meta & kartu nomor telepon!
-      if (ignoredChatKeywords.has(normM)) continue;
-      if (
-        lowerPre.includes('auto-detected') ||
-        lowerPre.includes('identified a lead') ||
-        lowerPre.includes('labelled the chat') ||
-        lowerPre.includes('labeled the chat') ||
-        lowerPre.includes('mengidentifikasi prospek') ||
-        lowerPre.includes('melabeli obrolan') ||
-        lowerPre.includes('pesan whatsapp') ||
-        lowerPre.includes('panggilan whatsapp') ||
-        lowerPre.includes('whatsapp message') ||
-        lowerPre.includes('whatsapp call') ||
-        lowerPre === 'nomor telepon' ||
-        lowerPre === 'phone number' ||
-        lowerPre === 'learn more' ||
-        lowerPre === 'pelajari selengkapnya'
-      ) {
-        continue;
-      }
-
-      // Buang bubble yang HANYA berisi nomor telepon internasional/lokal atau ID PLN / ID Pelanggan (kartu kontak IG)
-      if (/^\+?\d[\d\s\-()]{6,22}$/.test(normM)) {
-        continue;
-      }
-      const cleanDigitsOnly = normM.replace(/\D/g, '');
-      const isMostlyNumeric = cleanDigitsOnly.length >= 7 && normM.replace(/[\d\s\-+()]/g, '').length === 0;
-      if (isMostlyNumeric) {
-        const plnDigits = (activeTicket.pln_id || '').replace(/\D/g, '');
-        const custDigits = (activeTicket.customer_id || '').replace(/\D/g, '');
-        const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
-        const altPhoneDigits = (activeTicket.alt_phone || '').replace(/\D/g, '').slice(-8);
-        if (
-          (plnDigits && (cleanDigitsOnly === plnDigits || plnDigits.includes(cleanDigitsOnly))) ||
-          (custDigits && (cleanDigitsOnly === custDigits || custDigits.includes(cleanDigitsOnly))) ||
-          (ticketPhoneDigits && cleanDigitsOnly.includes(ticketPhoneDigits)) ||
-          (altPhoneDigits && cleanDigitsOnly.includes(altPhoneDigits))
-        ) {
-          continue;
-        }
-      }
-
-      // JIKA INI BUBBLE PESAN KELUAR (OUTGOING)
-      if (item.direction === 'out') {
-        // Cek apakah pesan keluar ini sudah tercatat di database
-        if (!outBodies.has(normM)) {
-          console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
-          await supabase.from('ticket_messages').insert({
-            ticket_id: activeTicket.id,
-            direction: 'out',
-            sender: 'admin',
-            body: m,
-            ig_mid: `from_ig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          });
-          outBodies.add(normM);
-        }
-        continue; // Lewati, JANGAN masukkan ke csBubbles
-      }
-
-      // JIKA INI BUBBLE PESAN MASUK (INCOMING / CS)
-      if (outBodies.has(normM)) continue;
-      // Abaikan jika ini adalah format laporan pembuka kita sendiri
-      if (
-        (m.includes('ID Pelanggan') && (m.includes('Keluhan:') || m.includes('Nama Pelanggan:'))) ||
-        m.includes('Selamat Pagi/Siang Kak, izin melaporkan')
-      ) {
-        continue;
-      }
-      if (activeTicket.pln_id && m.includes(activeTicket.pln_id) && m.includes('ID PLN')) continue;
-      if (m.includes(activeTicket.name) && (m.includes('Keluhan:') || m.includes('Alamat:'))) continue;
-
-      // Abaikan jika bubble HANYA nomor telepon atau cocok dengan nomor HP pelanggan / nomor alternatif
-      const cleanMDigits = m.replace(/\D/g, '');
-      const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
-      const altPhoneDigits = (activeTicket.alt_phone || '').replace(/\D/g, '').slice(-8);
-
-      if (ticketPhoneDigits && cleanMDigits.length >= 7 && cleanMDigits.includes(ticketPhoneDigits) && m.length < 30) {
-        continue;
-      }
-      if (altPhoneDigits && cleanMDigits.length >= 7 && cleanMDigits.includes(altPhoneDigits) && m.length < 30) {
-        continue;
-      }
-
-      // Abaikan pesan antrean otomatis CS / bot pesan tunggu live chat / info profil kontak / divider UI
-      const lowerM = m.toLowerCase();
-      if (
-        lowerM === 'seen' ||
-        lowerM.startsWith('seen ') ||
-        lowerM === 'sent' ||
-        lowerM.startsWith('sent ') ||
-        lowerM === 'delivered' ||
-        lowerM.startsWith('delivered ') ||
-        lowerM === 'active now' ||
-        lowerM.startsWith('active ') ||
-        lowerM.includes('typing...') ||
-        lowerM === 'new messages' ||
-        lowerM === 'new message' ||
-        lowerM === 'pesan baru' ||
-        lowerM === 'unread messages' ||
-        lowerM === 'pesan belum dibaca' ||
-        lowerM === 'nomor telepon' ||
-        lowerM === 'phone number' ||
-        lowerM.includes('pesan whatsapp') ||
-        lowerM.includes('panggilan whatsapp') ||
-        lowerM.includes('whatsapp message') ||
-        lowerM.includes('whatsapp call') ||
-        lowerM === 'today' ||
-        lowerM === 'yesterday' ||
-        lowerM === 'hari ini' ||
-        lowerM === 'kemarin' ||
-        lowerM.includes('auto-detected') ||
-        lowerM.includes('outcome') ||
-        lowerM.startsWith('+55 ') ||
-        lowerM.startsWith('phone number') ||
-        lowerM.includes('business account') ||
-        lowerM.includes('view profile') ||
-        lowerM.includes('suggested')
-      ) {
-        continue;
-      }
-
-      // Hindari duplikat bubble berurutan
-      if (csBubbles.length === 0 || csBubbles[csBubbles.length - 1] !== m) {
-        csBubbles.push(m);
-      }
-    }
+    const { csBubbles } = await extractTicketCsBubbles(messages, activeTicket, {
+      syncManualOut: true,
+      requireOpeningIndex: false,
+    });
 
     if (csBubbles.length === 0) return;
 
@@ -1884,24 +1921,7 @@ async function syncActiveChat(activeTicket) {
     }
 
     // 1. Simpan bubble pesan CS baru ke tabel ticket_messages agar admin melihat isi chat CS di Web
-    for (const bubble of csBubbles) {
-      const { data: existingMsg } = await supabase
-        .from('ticket_messages')
-        .select('id')
-        .eq('ticket_id', activeTicket.id)
-        .eq('direction', 'in')
-        .eq('body', bubble)
-        .maybeSingle();
-
-      if (!existingMsg) {
-        await supabase.from('ticket_messages').insert({
-          ticket_id: activeTicket.id,
-          direction: 'in',
-          sender: 'iconnet',
-          body: bubble,
-        });
-      }
-    }
+    await syncIncomingCsBubblesToDb(activeTicket.id, csBubbles);
 
     // 2. DETEKSI OUTPUT TIKET SECARA UNIVERSAL (Nomor Tiket / Restart Sistem / Gangguan Massal / Tagihan)
     const combinedCsText = csBubbles.join('\n');
@@ -1985,7 +2005,7 @@ async function syncActiveChat(activeTicket) {
         await waitForCsSessionClose(
           page,
           closingTextUsed || 'sudah cukup dan tidak ada lagi',
-          activeTicket.id,
+          activeTicket,
           closingStartedAtMs
         );
       }
@@ -2072,7 +2092,7 @@ async function syncActiveChat(activeTicket) {
           console.warn('⚠️ Gagal mengirim balasan resolusi:', e.message);
         }
 
-        await waitForCsSessionClose(page, replyMsg, activeTicket.id);
+        await waitForCsSessionClose(page, replyMsg, activeTicket);
       }
 
       const now = new Date().toISOString();
@@ -2295,7 +2315,7 @@ async function syncActiveChat(activeTicket) {
 
           if (isClosing) {
             console.log(`🏁 [SESI PENUTUPAN] AI telah menyampaikan salam penutup / merangkum resolusi sesi chat.`);
-            await waitForCsSessionClose(page, aiReply.text, activeTicket.id);
+            await waitForCsSessionClose(page, aiReply.text, activeTicket);
 
             const finalNow = new Date().toISOString();
             const isActualTicket = detectedOutcome && /^[A-Z0-9]{8}$/.test(detectedOutcome);
