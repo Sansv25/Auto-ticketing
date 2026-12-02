@@ -1219,7 +1219,11 @@ function hasCsGoodbyePhrase(text, allowStandaloneGreeting = false) {
     lower.includes('selamat beraktivitas') ||
     lower.includes('sehat selalu') ||
     lower.includes('terima kasih kembali') ||
-    lower.includes('sampai jumpa')
+    lower.includes('sampai jumpa') ||
+    lower.includes('membutuhkan bantuan lainnya dapat menghubungi kami kembali') ||
+    lower.includes('dapat menghubungi kami kembali') ||
+    lower.includes('memberikan rating atas pelayanan') ||
+    lower.includes('omni.botika.online/satisfaction')
   ) {
     return true;
   }
@@ -1539,25 +1543,30 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
   }
 
   let openingMsgIndex = -1;
+  let otherTicketBarrierIdx = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const item = messages[i];
-    const text = item.text;
-    const isOurOpeningReport =
+    const text = item.text || '';
+    const isOpeningReportShape =
       item.direction === 'out' &&
-      activeTicket.customer_id &&
-      text.includes(activeTicket.customer_id) &&
       (text.includes('ID Pelanggan') ||
         text.includes('Nama Pelanggan') ||
         text.includes('Keluhan:') ||
         text.includes('izin melaporkan'));
-    if (isOurOpeningReport) {
-      openingMsgIndex = i;
-      break;
+    if (isOpeningReportShape) {
+      if (activeTicket.customer_id && text.includes(activeTicket.customer_id)) {
+        openingMsgIndex = i;
+        break;
+      }
+      if (otherTicketBarrierIdx === -1) {
+        otherTicketBarrierIdx = i;
+      }
     }
   }
 
   if (openingMsgIndex === -1 && activeTicket.customer_id) {
-    for (let i = 0; i < messages.length; i++) {
+    const minSearchIdx = otherTicketBarrierIdx >= 0 ? otherTicketBarrierIdx + 1 : 0;
+    for (let i = minSearchIdx; i < messages.length; i++) {
       if (messages[i].text.includes(activeTicket.customer_id)) {
         openingMsgIndex = i;
         break;
@@ -1565,26 +1574,84 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
   }
 
+  const { data: ticketDbMsgs } = await supabase
+    .from('ticket_messages')
+    .select('direction, body')
+    .eq('ticket_id', activeTicket.id)
+    .order('created_at', { ascending: true });
+
+  const outBodies = new Set(
+    (ticketDbMsgs || [])
+      .filter((m) => m.direction === 'out')
+      .map((o) => (o.body || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+  );
+
+  let startIndex = openingMsgIndex + 1;
+
+  // Fallback jika pesan pembuka ter-unmount oleh virtual scroller Instagram (misal saat chat sangat panjang)
   if (openingMsgIndex === -1) {
-    if (activeTicket.started_at && !options.requireOpeningIndex) {
-      openingMsgIndex = 0;
+    const minIdx = otherTicketBarrierIdx >= 0 ? otherTicketBarrierIdx + 1 : 0;
+    const knownAnchors = (ticketDbMsgs || [])
+      .map((m) => ({
+        direction: m.direction,
+        norm: (m.body || '').replace(/\s+/g, ' ').trim().toLowerCase(),
+      }))
+      .filter((a) => a.norm.length >= 25);
+
+    const isKnownMatch = (msgItem) => {
+      const msgNorm = (msgItem.text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (msgNorm.length < 25) return null;
+      return (
+        knownAnchors.find(
+          (a) =>
+            a.direction === msgItem.direction &&
+            (msgNorm === a.norm ||
+              msgNorm.includes(a.norm.slice(0, 45)) ||
+              a.norm.includes(msgNorm.slice(0, 45)))
+        ) || null
+      );
+    };
+
+    // Cari dari pesan paling bawah agar tidak salah mengaitkan bubble milik tiket sebelumnya
+    let anchorIdx = -1;
+    let anchorDir = null;
+    for (let i = messages.length - 1; i >= minIdx; i--) {
+      const m = isKnownMatch(messages[i]);
+      if (m) {
+        anchorIdx = i;
+        anchorDir = m.direction;
+        // Mundur selama masih berada di rangkaian bubble tiket ini yang ter-render di DOM
+        for (let j = i - 1; j >= minIdx; j--) {
+          const prevMatch = isKnownMatch(messages[j]);
+          if (prevMatch) {
+            anchorIdx = j;
+            anchorDir = prevMatch.direction;
+          } else {
+            break;
+          }
+        }
+        break;
+      }
+    }
+
+    if (anchorIdx !== -1) {
+      openingMsgIndex = anchorIdx;
+      startIndex = anchorDir === 'out' ? anchorIdx + 1 : anchorIdx;
+    } else if (activeTicket.started_at && !options.requireOpeningIndex) {
+      openingMsgIndex = minIdx;
+      startIndex = minIdx;
     } else {
       return { csBubbles: [], openingMsgIndex: -1 };
     }
+  } else if (
+    openingMsgIndex === 0 &&
+    (!activeTicket.customer_id || !messages[0]?.text.includes(activeTicket.customer_id))
+  ) {
+    startIndex = 0;
   }
 
-  const { data: outMsgs } = await supabase
-    .from('ticket_messages')
-    .select('body')
-    .eq('ticket_id', activeTicket.id)
-    .eq('direction', 'out');
-  const outBodies = new Set((outMsgs || []).map((o) => (o.body || '').replace(/\s+/g, ' ').trim()));
-
   const csBubbles = [];
-  const startIndex =
-    openingMsgIndex === 0 && (!activeTicket.customer_id || !messages[0]?.text.includes(activeTicket.customer_id))
-      ? 0
-      : openingMsgIndex + 1;
 
   for (let i = startIndex; i < messages.length; i++) {
     const item = messages[i];
@@ -1751,10 +1818,44 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
 
   const startWait = Number.isFinite(closingStartedAtMs) ? closingStartedAtMs : Date.now();
   const fiveMinutesMs = 5 * 60 * 1000;
-  const closingSnippet = (closingText || '').slice(0, 30).toLowerCase();
   let answeredFollowUp = false;
   let loggedOver5Min = false;
   let loopCount = 0;
+
+  // Bangun daftar anchor pesan keluar terbaru -> terlama untuk tahan terhadap virtual scroller Instagram
+  const closingAnchors = [];
+  const pushAnchor = (txt, direction = 'out', toFront = false) => {
+    const norm = (txt || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (norm.length < 15) return;
+    const snip = norm.slice(0, 40);
+    if (!closingAnchors.some((a) => a.snip === snip && a.direction === direction)) {
+      if (toFront) closingAnchors.unshift({ snip, direction });
+      else closingAnchors.push({ snip, direction });
+    }
+  };
+
+  pushAnchor(closingText, 'out');
+  try {
+    const { data: existingDbMsgs } = await supabase
+      .from('ticket_messages')
+      .select('direction, body, ig_mid')
+      .eq('ticket_id', activeTicketId)
+      .order('created_at', { ascending: false });
+
+    for (const m of existingDbMsgs || []) {
+      if ((m.ig_mid || '').startsWith('closing_followup_')) {
+        answeredFollowUp = true;
+      }
+      if (m.direction === 'out') {
+        pushAnchor(m.body, 'out');
+      }
+    }
+    for (const m of existingDbMsgs || []) {
+      if (m.direction === 'in') {
+        pushAnchor(m.body, 'in');
+      }
+    }
+  } catch { }
 
   while (true) {
     await new Promise((r) => setTimeout(r, 4000));
@@ -1799,19 +1900,29 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
         await syncIncomingCsBubblesToDb(activeTicketId, allTicketCsBubbles);
       }
 
-      // Cari posisi salam penutup kita sendiri, lalu ambil hanya pesan CS yang muncul SETELAHNYA
+      // Cari posisi anchor terbaru tiket ini di DOM (mulai dari pesan keluar terbaru seperti follow-up/closing),
+      // lalu ambil semua pesan CS yang muncul SETELAHNYA
       let afterClosing = [];
-      if (closingSnippet && rawMsgs.length > 0) {
-        let idx = -1;
-        for (let i = rawMsgs.length - 1; i >= 0; i--) {
-          if (rawMsgs[i].text.toLowerCase().includes(closingSnippet)) {
-            idx = i;
-            break;
+      if (closingAnchors.length > 0 && rawMsgs.length > 0) {
+        let anchorIdx = -1;
+        let anchorDir = 'out';
+        for (const anchor of closingAnchors) {
+          for (let i = rawMsgs.length - 1; i >= 0; i--) {
+            if (rawMsgs[i].direction !== anchor.direction) continue;
+            const normText = (rawMsgs[i].text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (normText.includes(anchor.snip)) {
+              anchorIdx = i;
+              anchorDir = anchor.direction;
+              break;
+            }
           }
+          if (anchorIdx !== -1) break;
         }
-        if (idx !== -1) {
+
+        if (anchorIdx !== -1) {
+          const sliceStart = anchorDir === 'out' ? anchorIdx + 1 : anchorIdx;
           afterClosing = rawMsgs
-            .slice(idx + 1)
+            .slice(sliceStart)
             .filter((item) => item.direction === 'in')
             .map((item) => item.text)
             .filter((txt) => {
@@ -1842,6 +1953,15 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
               requireOpeningIndex: true,
             });
             await syncIncomingCsBubblesToDb(activeTicketId, finalBubbles);
+            const extraAfter = closingAnchors.length > 0
+              ? finalRaw
+                  .slice(Math.max(0, finalRaw.length - 6))
+                  .filter((item) => item.direction === 'in')
+                  .map((item) => item.text)
+              : [];
+            if (extraAfter.length > 0 && finalBubbles.length === 0) {
+              await syncIncomingCsBubblesToDb(activeTicketId, extraAfter);
+            }
           } catch { }
           return;
         }
@@ -1857,6 +1977,10 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
             afterLower.includes('hal lain yang bisa kami bantu') ||
             afterLower.includes('masih ada yang dapat kami bantu') ||
             afterLower.includes('masih ada yang bisa kami bantu') ||
+            afterLower.includes('ada yang dapat kami bantu') ||
+            afterLower.includes('ada yang bisa kami bantu') ||
+            afterLower.includes('dapat kami bantu kembali') ||
+            afterLower.includes('dapat dibantu kembali') ||
             afterLower.includes('bisa dibantu kembali') ||
             afterLower.includes('bisa kami bantu kembali') ||
             afterLower.includes('ada pertanyaan lain'));
@@ -1873,6 +1997,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
             body: followUpMsg,
             ig_mid: `closing_followup_${activeTicketId}_${Date.now()}`,
           });
+          pushAnchor(followUpMsg, 'out', true);
         }
       }
     } catch {
@@ -1955,14 +2080,18 @@ async function syncActiveChat(activeTicket) {
         .from('ticket_messages')
         .select('body, ig_mid, created_at')
         .eq('ticket_id', activeTicket.id)
-        .eq('direction', 'out');
+        .eq('direction', 'out')
+        .order('created_at', { ascending: true });
 
-      const closingMsgRow = (outMsgs || []).find(
-        (m) =>
-          (m.ig_mid || '').startsWith('closing_') ||
-          (m.body || '').toLowerCase().includes('sudah cukup') ||
-          (m.body || '').toLowerCase().includes('tidak ada lagi')
-      );
+      const closingMsgRow = (outMsgs || [])
+        .slice()
+        .reverse()
+        .find(
+          (m) =>
+            (m.ig_mid || '').startsWith('closing_') ||
+            (m.body || '').toLowerCase().includes('sudah cukup') ||
+            (m.body || '').toLowerCase().includes('tidak ada lagi')
+        );
       const hasSentClosing = Boolean(closingMsgRow);
 
       // Cek apakah CS sudah menutup sesi (misal saat bot sempat mati/off)
