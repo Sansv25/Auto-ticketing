@@ -9,7 +9,7 @@ echo ========================================================
 echo.
 echo Memeriksa instalasi Node.js...
 where node >nul 2>nul
-if %errorlevel% neq 0 goto NO_NODE
+if errorlevel 1 goto NO_NODE
 
 echo Node.js terdeteksi!
 cd /d "%~dp0"
@@ -21,36 +21,38 @@ if not exist "node_modules\@supabase\supabase-js" (
 
 set "BOT_PROFILE="
 set "BOT_DISPLAY=Utama"
-if not "%~1"=="" (
-    set "BOT_PROFILE=%~1"
-    set "BOT_PROFILE=%BOT_PROFILE:--profile=%"
-    if "%BOT_PROFILE:~0,1%"=="=" set "BOT_PROFILE=%BOT_PROFILE:~1%"
-    set "BOT_PROFILE=%BOT_PROFILE:~0,40%"
-)
+if "%~1"=="" goto SELECT_PROFILE
 
-if exist "profiles.mjs" (
-    echo.
-    set "BOT_SEL_ENV=%TEMP%\bot_sel_%RANDOM%_%RANDOM%.cmd"
-    if defined BOT_PROFILE (
-        node profiles.mjs select-bot --current="%BOT_PROFILE%" --out="%BOT_SEL_ENV%"
-    ) else (
-        node profiles.mjs select-bot --out="%BOT_SEL_ENV%"
-    )
-    if errorlevel 1 (
-        if exist "%BOT_SEL_ENV%" del /q "%BOT_SEL_ENV%" >nul 2>nul
-        echo.
-        pause
-        exit /b 1
-    )
-    if exist "%BOT_SEL_ENV%" (
-        call "%BOT_SEL_ENV%"
-        del /q "%BOT_SEL_ENV%" >nul 2>nul
-    )
-) else (
-    set "BOT_PROFILE=default"
-    set "BOT_DISPLAY=Utama"
-)
+set "RAW_ARG=%~1"
+set "BOT_PROFILE=%RAW_ARG:--profile=%"
+if "%BOT_PROFILE:~0,1%"=="=" set "BOT_PROFILE=%BOT_PROFILE:~1%"
+set "BOT_PROFILE=%BOT_PROFILE:~0,40%"
 
+:SELECT_PROFILE
+if not exist "profiles.mjs" goto FALLBACK_DEFAULT
+
+echo.
+set "BOT_SEL_ENV=%TEMP%\bot_sel_%RANDOM%_%RANDOM%.cmd"
+if defined BOT_PROFILE goto RUN_SELECTOR_CURRENT
+node profiles.mjs select-bot --out="%BOT_SEL_ENV%"
+goto CHECK_SELECTOR_RESULT
+
+:RUN_SELECTOR_CURRENT
+node profiles.mjs select-bot --current="%BOT_PROFILE%" --out="%BOT_SEL_ENV%"
+
+:CHECK_SELECTOR_RESULT
+if errorlevel 1 goto SELECT_CANCELLED
+if exist "%BOT_SEL_ENV%" (
+    call "%BOT_SEL_ENV%"
+    del /q "%BOT_SEL_ENV%" >nul 2>nul
+)
+goto START_TITLE
+
+:FALLBACK_DEFAULT
+set "BOT_PROFILE=default"
+set "BOT_DISPLAY=Utama"
+
+:START_TITLE
 if not defined BOT_PROFILE set "BOT_PROFILE=default"
 title Bot Piket ICONNET - [%BOT_DISPLAY%]
 
@@ -75,6 +77,12 @@ if %errorlevel% equ 42 (
 
 pause
 exit /b 0
+
+:SELECT_CANCELLED
+if exist "%BOT_SEL_ENV%" del /q "%BOT_SEL_ENV%" >nul 2>nul
+echo.
+pause
+exit /b 1
 
 :NO_NODE
 color 0C

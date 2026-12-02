@@ -83,25 +83,42 @@ export function isPidRunning(pid) {
   }
 }
 
+/** Checks whether Windows Chrome is actively holding an exclusive lock on <profileDir>/lockfile. */
+export function isChromeProfileInUse(profileDir) {
+  const chromeLockFile = path.join(profileDir, 'lockfile');
+  if (!fs.existsSync(chromeLockFile)) return false;
+  try {
+    const fd = fs.openSync(chromeLockFile, 'r+');
+    fs.closeSync(fd);
+    return false;
+  } catch (err) {
+    return err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES';
+  }
+}
+
 /** Reads active lock info for a profile dir, cleaning up stale locks from crashed runs. */
 export function readProfileLock(profileDir) {
   const lockFile = path.join(profileDir, LOCK_FILENAME);
-  if (!fs.existsSync(lockFile)) {
-    return { locked: false };
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
-    if (raw && isPidRunning(raw.pid)) {
-      return { locked: true, ...raw };
+  if (fs.existsSync(lockFile)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(lockFile, 'utf-8'));
+      if (raw && isPidRunning(raw.pid)) {
+        return { locked: true, source: 'bot', ...raw };
+      }
+      try {
+        fs.unlinkSync(lockFile);
+      } catch { }
+    } catch {
+      try {
+        fs.unlinkSync(lockFile);
+      } catch { }
     }
-    try {
-      fs.unlinkSync(lockFile);
-    } catch { }
-  } catch {
-    try {
-      fs.unlinkSync(lockFile);
-    } catch { }
   }
+
+  if (isChromeProfileInUse(profileDir)) {
+    return { locked: true, source: 'chrome', pid: null };
+  }
+
   return { locked: false };
 }
 
@@ -272,7 +289,9 @@ function formatProfileLine(p, idx) {
     ? ''
     : ' [Belum login]';
   const statusTag = p.lock?.locked
-    ? ` [SEDANG JALAN - PID ${p.lock.pid}]`
+    ? p.lock.pid
+      ? ` [SEDANG JALAN - PID ${p.lock.pid}]`
+      : ' [SEDANG JALAN - Chrome aktif]'
     : p.exists
     ? ' [SIAP]'
     : '';
@@ -350,9 +369,10 @@ async function runLoginSelector(outPath) {
 
       const freshLock = readProfileLock(chosen.dir);
       if (freshLock.locked) {
+        const lockDesc = freshLock.pid ? `PID ${freshLock.pid}` : 'Chrome masih terbuka/berjalan';
         console.log('');
-        console.log(`[BLOKIR] Profil "${chosen.displayName}" sedang dipakai oleh bot yang aktif (PID ${freshLock.pid}).`);
-        console.log('Tutup dulu jendela bot untuk profil tersebut sebelum membuka Chrome login, atau pilih profil lain.\n');
+        console.log(`[BLOKIR] Profil "${chosen.displayName}" sedang dipakai oleh bot/Chrome yang aktif (${lockDesc}).`);
+        console.log('Tutup dulu jendela bot/Chrome untuk profil tersebut sebelum membuka Chrome login, atau pilih profil lain.\n');
         continue;
       }
 
@@ -394,8 +414,9 @@ async function runBotSelector(outPath, currentProfileArg) {
   if (profiles.length <= 1) {
     const only = profiles[0];
     if (only.lock?.locked) {
+      const lockDesc = only.lock.pid ? `PID ${only.lock.pid}` : 'Chrome masih aktif';
       console.log('');
-      console.log(`[!] Bot untuk ${only.displayName} sudah berjalan di jendela lain (PID ${only.lock.pid}).`);
+      console.log(`[!] Bot untuk ${only.displayName} sudah berjalan di jendela lain (${lockDesc}).`);
       console.log('    Untuk menjalankan akun kedua, login akun baru lewat 1_LOGIN_INSTAGRAM.bat terlebih dahulu.');
       return 2;
     }
@@ -432,8 +453,9 @@ async function runBotSelector(outPath, currentProfileArg) {
       const chosen = currentProfiles[num - 1];
       const freshLock = readProfileLock(chosen.dir);
       if (freshLock.locked) {
+        const lockDesc = freshLock.pid ? `PID ${freshLock.pid}` : 'Chrome masih aktif';
         console.log('');
-        console.log(`[BLOKIR] Profil "${chosen.displayName}" SEDANG JALAN di jendela lain (PID ${freshLock.pid}).`);
+        console.log(`[BLOKIR] Profil "${chosen.displayName}" SEDANG JALAN di jendela lain (${lockDesc}).`);
         console.log('         Pilih profil lain agar tidak bentrok!\n');
         continue;
       }
