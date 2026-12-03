@@ -217,25 +217,40 @@ function saveLocalEnv(config) {
 
 // Sinkronisasi otomatis konfigurasi & NVIDIA_NIM_API_KEY dari Supabase
 let lastConfigSyncTime = 0;
+let queueWaitReminderMinutes = 2;
+
+function parseQueueWaitMinutes(rawVal, fallback = 2) {
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Math.min(60, num);
+}
+
 async function syncRemoteConfig() {
   lastConfigSyncTime = Date.now();
   try {
-    const { data: settingRow, error } = await supabase
+    const { data: settingsRows, error } = await supabase
       .from('ticketing_settings')
-      .select('value')
-      .eq('key', 'nvidia_nim_api_key')
-      .maybeSingle();
+      .select('key, value')
+      .in('key', ['nvidia_nim_api_key', 'queue_wait_reminder_minutes']);
 
-    if (!error && settingRow?.value) {
-      const rawVal = settingRow.value;
-      const serverKey = (typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal))
-        .replace(/^"|"$/g, '')
-        .trim();
+    if (!error && Array.isArray(settingsRows)) {
+      const apiRow = settingsRows.find((r) => r.key === 'nvidia_nim_api_key');
+      if (apiRow?.value) {
+        const rawVal = apiRow.value;
+        const serverKey = (typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal))
+          .replace(/^"|"$/g, '')
+          .trim();
 
-      if (serverKey && serverKey !== nvidiaApiKey) {
-        nvidiaApiKey = serverKey;
-        logEvent(`[CONFIG] ✓ NVIDIA NIM API Key disinkronkan dari server (${nvidiaApiKey.slice(0, 10)}...)`);
-        saveLocalEnv({ supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+        if (serverKey && serverKey !== nvidiaApiKey) {
+          nvidiaApiKey = serverKey;
+          logEvent(`[CONFIG] ✓ NVIDIA NIM API Key disinkronkan dari server (${nvidiaApiKey.slice(0, 10)}...)`);
+          saveLocalEnv({ supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+        }
+      }
+
+      const waitRow = settingsRows.find((r) => r.key === 'queue_wait_reminder_minutes');
+      if (waitRow && waitRow.value !== null && waitRow.value !== undefined) {
+        queueWaitReminderMinutes = parseQueueWaitMinutes(waitRow.value, queueWaitReminderMinutes);
       }
     }
   } catch (e) {
@@ -2022,6 +2037,102 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
   }
 }
 
+const queueWaitSentTicketIds = new Set();
+
+/** Sends a one-time "Baik, saat ini saya masih menunggu" reply after waiting X minutes on CS auto-queue. */
+async function handleQueueWaitReminderIfDue(page, activeTicket) {
+  if (!activeTicket?.id || activeTicket.mode === 'manual') return;
+  if (queueWaitSentTicketIds.has(activeTicket.id)) return;
+
+  let waitMinutes = queueWaitReminderMinutes;
+  try {
+    const { data: waitSetting } = await supabase
+      .from('ticketing_settings')
+      .select('value')
+      .eq('key', 'queue_wait_reminder_minutes')
+      .maybeSingle();
+    if (waitSetting && waitSetting.value !== null && waitSetting.value !== undefined) {
+      waitMinutes = parseQueueWaitMinutes(waitSetting.value, waitMinutes);
+      queueWaitReminderMinutes = waitMinutes;
+    }
+  } catch { }
+
+  if (!Number.isFinite(waitMinutes) || waitMinutes <= 0) return;
+
+  const { data: msgs } = await supabase
+    .from('ticket_messages')
+    .select('direction, body, ig_mid, created_at')
+    .eq('ticket_id', activeTicket.id)
+    .order('created_at', { ascending: true });
+
+  if (!msgs || msgs.length === 0) return;
+
+  const alreadySent = msgs.some(
+    (m) =>
+      m.direction === 'out' &&
+      ((m.ig_mid || '').startsWith('queue_wait_') ||
+        (m.body || '').toLowerCase().includes('saat ini saya masih menunggu'))
+  );
+  if (alreadySent) {
+    queueWaitSentTicketIds.add(activeTicket.id);
+    return;
+  }
+
+  let latestQueueMsg = null;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    const low = (m.body || '').toLowerCase();
+    if (
+      m.direction === 'in' &&
+      (low.includes('seluruh agent') || low.includes('melayani pelanggan lain'))
+    ) {
+      latestQueueMsg = m;
+      break;
+    }
+  }
+  if (!latestQueueMsg?.created_at) return;
+
+  const queueTimeMs = new Date(latestQueueMsg.created_at).getTime();
+  if (!Number.isFinite(queueTimeMs)) return;
+
+  // Pastikan timer dihitung dari aktivitas terakhir setelah pesan antrean muncul
+  let waitSinceMs = queueTimeMs;
+  for (const m of msgs) {
+    const ts = new Date(m.created_at).getTime();
+    if (Number.isFinite(ts) && ts > waitSinceMs) {
+      waitSinceMs = ts;
+    }
+  }
+
+  const targetMs = waitMinutes * 60 * 1000;
+  const elapsedMs = Date.now() - waitSinceMs;
+  if (elapsedMs < targetMs) {
+    const elapsedSec = Math.max(0, Math.floor(elapsedMs / 1000));
+    const targetSec = Math.max(1, Math.round(targetMs / 1000));
+    updateStatusLine(`[${getRunnerLabel()}] ⏳ Antrean CS (${elapsedSec}d / ${targetSec}d sebelum konfirmasi tunggu)...`);
+    return;
+  }
+
+  const waitReplyText = 'Baik, saat ini saya masih menunggu';
+  queueWaitSentTicketIds.add(activeTicket.id);
+  logEvent(`\n⏳ [KONFIRMASI ANTREAN CS] Belum ada lanjutan chat CS selama ${waitMinutes} menit. Mengirim: "${waitReplyText}"`);
+
+  try {
+    await sendMessageToDirectThread(page, waitReplyText);
+    await supabase.from('ticket_messages').insert({
+      ticket_id: activeTicket.id,
+      direction: 'out',
+      sender: 'ai',
+      body: waitReplyText,
+      ig_mid: `queue_wait_${activeTicket.id}_${Date.now()}`,
+    });
+    lastAnsweredMessage = '';
+  } catch (err) {
+    queueWaitSentTicketIds.delete(activeTicket.id);
+    console.warn('⚠️ Gagal mengirim konfirmasi menunggu antrean CS:', err.message);
+  }
+}
+
 // Cek Pesan Masuk, Ekstrak Nomor Tiket, & Jalankan AI Auto-Reply
 async function syncActiveChat(activeTicket) {
   try {
@@ -2310,18 +2421,20 @@ async function syncActiveChat(activeTicket) {
     // 4. BALASAN AI / ESCALATION UNTUK PERTANYAAN CS (JIKA CHAT BELUM BERAKHIR)
     const recentCsBubbles = csBubbles.slice(-4);
     const lastCsMessage = recentCsBubbles.join('\n');
+    const latestCsBubble = csBubbles[csBubbles.length - 1] || '';
 
-    // Jika pesan CS HANYA berisi pesan antrean otomatis ("seluruh agent sedang melayani"),
-    // jangan dibalas AI, biarkan tercatat di history chat dan tunggu sampai agent manusia menyapa/bertanya
-    const lowerCs = (lastCsMessage || '').toLowerCase();
+    // Jika pesan CS TERBARU adalah pesan antrean otomatis ("seluruh agent sedang melayani..."),
+    // tunggu sesuai waktu pengaturan AI (default 2 menit); jika belum ada chat lanjutan, kirim konfirmasi menunggu.
+    const lowerLatestCs = latestCsBubble.toLowerCase();
     const isQueueWaitingOnly =
-      (lowerCs.includes('seluruh agent') || lowerCs.includes('melayani pelanggan lain')) &&
-      !lowerCs.includes('yang akan membantu') &&
-      !lowerCs.includes('apakah dapat') &&
-      !lowerCs.includes('nomor tiket') &&
-      !lowerCs.includes('bisa dibantu');
+      (lowerLatestCs.includes('seluruh agent') || lowerLatestCs.includes('melayani pelanggan lain')) &&
+      !lowerLatestCs.includes('yang akan membantu') &&
+      !lowerLatestCs.includes('apakah dapat') &&
+      !lowerLatestCs.includes('nomor tiket') &&
+      !lowerLatestCs.includes('bisa dibantu');
 
     if (isQueueWaitingOnly) {
+      await handleQueueWaitReminderIfDue(page, activeTicket);
       return;
     }
 
