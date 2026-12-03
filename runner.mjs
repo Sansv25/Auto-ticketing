@@ -1317,9 +1317,17 @@ async function scrapeRawThreadMessages(page) {
       }
 
       let cardCheck = el.parentElement;
-      for (let step = 0; step < 6 && cardCheck && cardCheck !== document.body; step++) {
+      for (let step = 0; step < 5 && cardCheck && cardCheck !== document.body; step++) {
+        const roleAttr = cardCheck.getAttribute?.('role');
+        if (roleAttr === 'row' || roleAttr === 'grid' || roleAttr === 'main') {
+          break;
+        }
         if (cardCheck.querySelector && cardCheck.querySelector('a[href*="whatsapp.com"], a[href*="wa.me"]')) {
-          return true;
+          const cardText = (cardCheck.innerText || '').trim();
+          if (cardText.length < 180 && /(whatsapp|phone number|nomor telepon)/i.test(cardText)) {
+            return true;
+          }
+          break;
         }
         cardCheck = cardCheck.parentElement;
       }
@@ -1529,11 +1537,40 @@ async function scrapeRawThreadMessages(page) {
     }
 
     const allNodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
-    const leafNodes = allNodes.filter((n) => {
-      if (isInsideIgnoredContainer(n)) return false;
-      if (n.querySelector('div[dir="auto"], span[dir="auto"]')) return false;
-      return true;
-    });
+    const acceptedSet = new Set();
+    const leafNodes = [];
+    for (const n of allNodes) {
+      if (isInsideIgnoredContainer(n)) continue;
+      // Lewati jika node induknya sudah diambil sebagai bubble utuh
+      let coveredByAncestor = false;
+      let anc = n.parentElement;
+      while (anc && anc !== document.body) {
+        if (acceptedSet.has(anc)) {
+          coveredByAncestor = true;
+          break;
+        }
+        anc = anc.parentElement;
+      }
+      if (coveredByAncestor) continue;
+
+      const nestedDirNodes = Array.from(n.querySelectorAll('div[dir="auto"], span[dir="auto"]')).filter(
+        (child) => !child.parentElement?.closest('[dir="auto"]') || child.parentElement.closest('[dir="auto"]') === n
+      );
+      if (nestedDirNodes.length > 0) {
+        const fullLen = (n.innerText || '').replace(/\s+/g, ' ').trim().length;
+        const nestedLen = nestedDirNodes.reduce(
+          (sum, child) => sum + (child.innerText || '').replace(/\s+/g, ' ').trim().length,
+          0
+        );
+        // Hanya ambil node induk bila punya teks signifikan di luar child [dir="auto"] (misal link/nomor HP inline)
+        if (fullLen - nestedLen < 12) {
+          continue;
+        }
+      }
+
+      acceptedSet.add(n);
+      leafNodes.push(n);
+    }
 
     const items = [];
     for (const n of leafNodes) {
@@ -1732,14 +1769,19 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
 
     if (outBodies.has(normM)) continue;
+    const isCsConfirmationBubble =
+      lowerPre.includes('berikut data yang dikirimkan') ||
+      lowerPre.includes('apakah saat ini') ||
+      lowerPre.includes('menyetujui perubahan');
     if (
-      (m.includes('ID Pelanggan') && (m.includes('Keluhan:') || m.includes('Nama Pelanggan:'))) ||
-      m.includes('Selamat Pagi/Siang Kak, izin melaporkan')
+      !isCsConfirmationBubble &&
+      ((m.includes('ID Pelanggan') && (m.includes('Keluhan:') || m.includes('Nama Pelanggan:'))) ||
+        m.includes('Selamat Pagi/Siang Kak, izin melaporkan'))
     ) {
       continue;
     }
-    if (activeTicket.pln_id && m.includes(activeTicket.pln_id) && m.includes('ID PLN')) continue;
-    if (activeTicket.name && m.includes(activeTicket.name) && (m.includes('Keluhan:') || m.includes('Alamat:'))) continue;
+    if (!isCsConfirmationBubble && activeTicket.pln_id && m.includes(activeTicket.pln_id) && m.includes('ID PLN')) continue;
+    if (!isCsConfirmationBubble && activeTicket.name && m.includes(activeTicket.name) && (m.includes('Keluhan:') || m.includes('Alamat:'))) continue;
 
     const cleanMDigits = m.replace(/\D/g, '');
     const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
