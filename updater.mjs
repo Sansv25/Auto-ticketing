@@ -12,6 +12,7 @@ const BRANCH = 'main';
 
 const FILES_TO_UPDATE = [
   'runner.mjs',
+  'neon-client.mjs',
   'profiles.mjs',
   'package.json',
   'PETUNJUK_PENGGUNAAN.txt',
@@ -69,18 +70,29 @@ export async function checkForUpdates(silent = false) {
         execSync('git --version', { stdio: 'ignore' });
         if (!silent) console.log('[UPDATE] Memeriksa pembaruan via Git...');
 
-        const remoteOutput = execSync(`git ls-remote origin refs/heads/${BRANCH}`, { encoding: 'utf-8' });
-        const remoteSha = remoteOutput.split(/\s+/)[0]?.trim();
+        const dirtyOutput = execSync('git status --porcelain', { encoding: 'utf-8' }).trim();
+        execSync(`git fetch origin ${BRANCH} --quiet`, { stdio: 'ignore' });
+        const behindCount = Number(
+          execSync(`git rev-list --count HEAD..origin/${BRANCH}`, { encoding: 'utf-8' }).trim() || '0'
+        );
         const localSha = execSync('git rev-parse HEAD', { encoding: 'utf-8' }).trim();
+        const remoteSha = execSync(`git rev-parse origin/${BRANCH}`, { encoding: 'utf-8' }).trim();
 
-        if (remoteSha && remoteSha !== localSha) {
+        if (behindCount > 0 && !dirtyOutput) {
           console.log(`[UPDATE] 🚀 Versi baru terdeteksi (${remoteSha.slice(0, 7)})! Mengunduh update via git pull...`);
           execSync(`git pull origin ${BRANCH} --quiet`, { stdio: 'inherit' });
           writeFileAtomic(versionFile, remoteSha);
           console.log('[UPDATE] ✓ Berhasil diperbarui ke versi terbaru!');
           return { updated: true, newSha: remoteSha };
         } else {
-          if (!silent) console.log(`[UPDATE] ✓ Bot sudah versi terbaru (${(localSha || remoteSha || '').slice(0, 7)}).`);
+          const labelSha = (localSha || remoteSha || '').slice(0, 7);
+          if (!silent) {
+            console.log(
+              behindCount > 0 && dirtyOutput
+                ? `[UPDATE] ⚠️ Ada update remote, tetapi perubahan lokal belum di-commit. Menggunakan versi lokal (${labelSha}).`
+                : `[UPDATE] ✓ Bot sudah versi terbaru (${labelSha}).`
+            );
+          }
           if (localSha && !currentSha) writeFileAtomic(versionFile, localSha);
           return { updated: false };
         }

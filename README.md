@@ -1,7 +1,7 @@
 # 🤖 Bot Runner Otomasi Tiket ICONNET (Instagram DM)
 
 Aplikasi bot lokal untuk petugas piket magang ICONNET Bali & Nusa Tenggara. Bot ini berjalan di laptop petugas piket untuk:
-1. Memantau antrean pelaporan tiket dari web Supabase secara otomatis.
+1. Memantau antrean pelaporan tiket dari web Cloudflare/Neon secara otomatis.
 2. Mengetikkan data pelanggan dan keluhan ke DM Instagram `@iconnet.here`.
 3. Menjawab pertanyaan CS secara cerdas menggunakan AI Nemotron.
 4. Mengekstrak nomor tiket resmi atau resolusi (terisolir/gangguan massal) dan menutup sesi chat dengan aman.
@@ -23,8 +23,9 @@ Aplikasi bot lokal untuk petugas piket magang ICONNET Bali & Nusa Tenggara. Bot 
 
 ### Langkah 2: Mulai Shift Piket
 1. Klik ganda **`2_MULAI_PIKET.bat`**.
-2. *(Pertama kali saja)*: Masukkan email & password akun web Absensi Piket Anda di terminal.
-   - **Zero-Manual Config**: Anda tidak perlu memindahkan file `.env` secara manual! Bot otomatis mendownload konfigurasi dan kunci AI dari server Supabase.
+2. *(Pertama kali saja)*: Masukkan email & password akun web Absensi Piket (`https://absen-icnt.madesanjaya255.workers.dev`) di terminal.
+   - Jika biasa login web menggunakan tombol **Google**, buat password akun terlebih dahulu lewat menu **Profil Saya → Keamanan & Password Akun**.
+   - **Zero-Manual Config**: Anda tidak perlu memindahkan file `.env` secara manual! Bot otomatis mendownload konfigurasi dan kunci AI dari server Neon.
 3. Bot langsung aktif! Di halaman Web Ticketing akan muncul lencana:
    `🟢 Bot Piket Online (Nama Anda)`.
 4. Biarkan jendela terminal tetap terbuka selama jam kerja piket Anda.

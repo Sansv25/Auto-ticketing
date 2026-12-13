@@ -3,7 +3,7 @@ PANDUAN MENJALANKAN BOT OTOMASI TIKET PIKET ICONNET
 ============================================================
 
 Paket ini digunakan oleh anak magang / petugas piket yang bertugas
-untuk memantau antrean tiket dari web Supabase dan secara otomatis
+untuk memantau antrean tiket dari web Cloudflare/Neon dan secara otomatis
 mengirimkan pelaporan keluhan ke DM Instagram @iconnet.here.
 
 SYARAT DI LAPTOP PETUGAS:
@@ -17,9 +17,10 @@ LANGKAH PENGGUNAAN:
 
 2. Jalankan "2_MULAI_PIKET.bat" saat shift piket Anda dimulai:
    - Jika pertama kali di laptop ini, masukkan email dan password akun
-     web Absensi Anda di terminal.
+     web Absensi (https://absen-icnt.madesanjaya255.workers.dev) di terminal.
+     (Jika biasanya login via Google, buat password dulu di Web -> Profil Saya -> Keamanan & Password Akun)
    - TIDAK PERLU COPY MANUAL FILE .env! Konfigurasi dan Kunci AI akan
-     otomatis diunduh dari server Supabase dan disimpan sendiri oleh bot.
+     otomatis diunduh dari server Neon dan disimpan sendiri oleh bot.
    - Bot akan langsung aktif dan di web dashboard akan muncul indikator:
      "🟢 Bot Piket Online (Nama Anda)".
    - Biarkan jendela terminal tetap menyala selama jam piket.

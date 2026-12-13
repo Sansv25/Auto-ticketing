@@ -1,17 +1,26 @@
 /**
  * ICONNET TICKET RUNNER BOT (LOCAL PUPPETEER + AI AUTO-RESPONDER)
- * Memantau antrean tiket Supabase, mengetikkan pesan pembuka ke DM Instagram @iconnet.here,
- * menjawab pertanyaan CS secara cerdas menggunakan AI Nemotron, dan mengekstrak nomor tiket resmi.
+ * Sinkron dengan branch Cloudflare/Neon:
+ * - Auth: Neon Auth (Better Auth via Cloudflare Workers /api/auth)
+ * - Database: Neon Postgres Data API (@neon/postgrest-js)
+ * - Storage & Realtime Broadcast: Supabase Storage (`ticket-images`) & Broadcast Channel
  */
 
 import puppeteer from 'puppeteer-core';
-import { createClient } from '@supabase/supabase-js';
 import path from 'path';
 import fs from 'fs';
 import readline from 'readline';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { checkForUpdates } from './updater.mjs';
+import {
+  DEFAULT_SITE_URL,
+  DEFAULT_NEON_DATA_API_URL,
+  DEFAULT_SUPABASE_URL,
+  DEFAULT_SUPABASE_ANON_KEY,
+  sanitizeSiteUrl,
+  createBotCloudClients,
+} from './neon-client.mjs';
 import {
   resolveSelectedProfileName,
   getProfileDir as resolveProfileDir,
@@ -147,11 +156,18 @@ async function detectInstagramIdentity(page) {
   }
 }
 
-// Default fallback kredensial Supabase publik (client-side / anon)
-const DEFAULT_SUPABASE_URL = 'https://osaliefiqfydqibwfafl.supabase.co';
-const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable__9cQZi4_08SGPlkjwxj2Kg_HPOkWMw-';
+// Baca Env Cloudflare / Neon / Supabase Storage & AI Key
+function parseEnvValue(line) {
+  const eqIdx = line.indexOf('=');
+  if (eqIdx === -1) return null;
+  const key = line.slice(0, eqIdx).trim();
+  let val = line.slice(eqIdx + 1).trim();
+  if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
+  }
+  return { key, val };
+}
 
-// Baca Env Supabase & AI Key
 function loadEnv() {
   const envPaths = [
     path.resolve(__dirname, '.env'),
@@ -159,51 +175,81 @@ function loadEnv() {
     path.resolve(__dirname, '..', '.env.local'),
   ];
 
+  let siteUrl = sanitizeSiteUrl(process.env.SITE_URL || process.env.NEXT_PUBLIC_SITE_URL) || DEFAULT_SITE_URL;
+  let neonAuthUrl = (process.env.NEON_AUTH_BASE_URL || '').trim();
+  let neonDataApiUrl =
+    (process.env.NEXT_PUBLIC_NEON_DATA_API_URL || process.env.NEON_DATA_API_URL || DEFAULT_NEON_DATA_API_URL).trim();
   let supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL;
   let supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY;
-  let serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   let nvidiaApiKey = process.env.NVIDIA_NIM_API_KEY || '';
 
   for (const p of envPaths) {
     if (fs.existsSync(p)) {
       const content = fs.readFileSync(p, 'utf-8');
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('NEXT_PUBLIC_SUPABASE_URL=')) {
-          supabaseUrl = trimmed.split('=')[1].trim();
-        }
-        if (trimmed.startsWith('NEXT_PUBLIC_SUPABASE_ANON_KEY=')) {
-          supabaseAnonKey = trimmed.split('=')[1].trim();
-        }
-        if (trimmed.startsWith('SUPABASE_SERVICE_ROLE_KEY=')) {
-          serviceRoleKey = trimmed.split('=')[1].trim();
-        }
-        if (trimmed.startsWith('NVIDIA_NIM_API_KEY=')) {
-          nvidiaApiKey = trimmed.split('=')[1].trim();
+      for (const rawLine of content.split('\n')) {
+        const parsed = parseEnvValue(rawLine.trim());
+        if (!parsed || !parsed.key || parsed.key.startsWith('#')) continue;
+        const { key, val } = parsed;
+        if (!val) continue;
+
+        if (key === 'SITE_URL' || key === 'NEXT_PUBLIC_SITE_URL') {
+          const clean = sanitizeSiteUrl(val);
+          if (clean) siteUrl = clean;
+        } else if (key === 'NEON_AUTH_BASE_URL') {
+          // Gunakan proxy Cloudflare Workers /api/auth secara default agar 1 domain; override opsional via .env lokal bot
+          if (p === envPaths[0]) neonAuthUrl = val;
+        } else if (key === 'NEXT_PUBLIC_NEON_DATA_API_URL' || key === 'NEON_DATA_API_URL') {
+          neonDataApiUrl = val;
+        } else if (key === 'NEXT_PUBLIC_SUPABASE_URL') {
+          supabaseUrl = val;
+        } else if (key === 'NEXT_PUBLIC_SUPABASE_ANON_KEY') {
+          supabaseAnonKey = val;
+        } else if (key === 'NVIDIA_NIM_API_KEY') {
+          nvidiaApiKey = val;
         }
       }
     }
   }
 
-  return { supabaseUrl, supabaseAnonKey, serviceRoleKey, nvidiaApiKey };
+  return {
+    siteUrl,
+    neonAuthUrl: neonAuthUrl || `${siteUrl}/api/auth`,
+    neonDataApiUrl,
+    supabaseUrl,
+    supabaseAnonKey,
+    nvidiaApiKey,
+  };
 }
 
-let { supabaseUrl, supabaseAnonKey, serviceRoleKey, nvidiaApiKey } = loadEnv();
-const activeKey = serviceRoleKey || supabaseAnonKey;
+let {
+  siteUrl,
+  neonAuthUrl,
+  neonDataApiUrl,
+  supabaseUrl,
+  supabaseAnonKey,
+  nvidiaApiKey,
+} = loadEnv();
 
-const supabase = createClient(supabaseUrl, activeKey, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-  },
+const cloud = createBotCloudClients({
+  rootDir: __dirname,
+  siteUrl,
+  neonAuthUrl,
+  neonDataApiUrl,
+  supabaseUrl,
+  supabaseAnonKey,
 });
+const db = cloud.db;
+const storageClient = cloud.storage;
+const realtimeClient = cloud.realtimeClient;
 
 // Simpan / update file .env lokal secara otomatis jika belum ada atau diperbarui dari server
 function saveLocalEnv(config) {
   try {
     const envPath = path.resolve(__dirname, '.env');
     const content = [
-      '# Konfigurasi Koneksi Supabase & AI Nemotron (Auto-Generated)',
+      '# Konfigurasi Koneksi Cloudflare + Neon + Supabase Storage & AI Nemotron (Auto-Generated)',
+      `SITE_URL=${config.siteUrl || DEFAULT_SITE_URL}`,
+      `NEXT_PUBLIC_NEON_DATA_API_URL=${config.neonDataApiUrl || DEFAULT_NEON_DATA_API_URL}`,
       `NEXT_PUBLIC_SUPABASE_URL=${config.supabaseUrl || DEFAULT_SUPABASE_URL}`,
       `NEXT_PUBLIC_SUPABASE_ANON_KEY=${config.supabaseAnonKey || DEFAULT_SUPABASE_ANON_KEY}`,
       `NVIDIA_NIM_API_KEY=${config.nvidiaApiKey || ''}`,
@@ -215,7 +261,7 @@ function saveLocalEnv(config) {
   }
 }
 
-// Sinkronisasi otomatis konfigurasi & NVIDIA_NIM_API_KEY dari Supabase
+// Sinkronisasi otomatis konfigurasi & NVIDIA_NIM_API_KEY dari Neon Postgres
 let lastConfigSyncTime = 0;
 let queueWaitReminderMinutes = 2;
 
@@ -228,7 +274,7 @@ function parseQueueWaitMinutes(rawVal, fallback = 2) {
 async function syncRemoteConfig() {
   lastConfigSyncTime = Date.now();
   try {
-    const { data: settingsRows, error } = await supabase
+    const { data: settingsRows, error } = await db
       .from('ticketing_settings')
       .select('key, value')
       .in('key', ['nvidia_nim_api_key', 'queue_wait_reminder_minutes']);
@@ -244,7 +290,7 @@ async function syncRemoteConfig() {
         if (serverKey && serverKey !== nvidiaApiKey) {
           nvidiaApiKey = serverKey;
           logEvent(`[CONFIG] ✓ NVIDIA NIM API Key disinkronkan dari server (${nvidiaApiKey.slice(0, 10)}...)`);
-          saveLocalEnv({ supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+          saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, nvidiaApiKey });
         }
       }
 
@@ -260,35 +306,14 @@ async function syncRemoteConfig() {
   // Jika file .env lokal belum ada tapi kredensial tersedia, simpan otomatis
   const envPath = path.resolve(__dirname, '.env');
   if (!fs.existsSync(envPath) && nvidiaApiKey) {
-    saveLocalEnv({ supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+    saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, nvidiaApiKey });
   }
 }
 
-// Otomatis perbarui file sesi jika token Supabase diperbarui
-supabase.auth.onAuthStateChange((event, session) => {
-  if (session) {
-    try {
-      const sessionFile = path.resolve(__dirname, '.session.json');
-      fs.writeFileSync(
-        sessionFile,
-        JSON.stringify(
-          {
-            access_token: session.access_token,
-            refresh_token: session.refresh_token,
-            user: session.user?.email || '',
-          },
-          null,
-          2
-        )
-      );
-    } catch { }
-  }
-});
-
-// Siarkan perubahan status tiket ke semua dashboard web yang sedang aktif
+// Siarkan perubahan status tiket ke semua dashboard web yang sedang aktif (Supabase Broadcast)
 async function broadcastTicketEvent(action = 'update', ticketId = null) {
   try {
-    const ch = supabase.channel('tickets-realtime-feed');
+    const ch = realtimeClient.channel('tickets-realtime-feed');
     await ch.send({
       type: 'broadcast',
       event: 'ticket_changed',
@@ -475,8 +500,16 @@ function getWitaTimeContext() {
   };
 }
 
+function detectTicketCategory(complaint) {
+  const upper = String(complaint || '').trim().toUpperCase();
+  if (upper.includes('[KATEGORI: UBAH DATA]')) return 'ubah_data';
+  if (upper.includes('[KATEGORI: FIX BILLING]')) return 'fix_billing';
+  return 'gangguan';
+}
+
 // Otak AI: Menjawab Pertanyaan CS ICONNET Sesuai Data Tiket & Deteksi Penutupan Percakapan
 async function generateAIReply(ticket, incomingMessage) {
+  const ticketCategory = detectTicketCategory(ticket.complaint);
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
   const statusIndikatorText = isLoss ? 'lampu indikator merah (LOS)' : 'tidak ada indikator merah';
   const timeContext = getWitaTimeContext();
@@ -489,10 +522,10 @@ async function generateAIReply(ticket, incomingMessage) {
   }
   const csSalutation = csName ? `Kak ${csName}` : 'Kak';
 
-  // Cek apakah tiket memiliki foto lampiran di Supabase
+  // Cek apakah tiket memiliki foto lampiran di database Neon
   let hasImages = false;
   try {
-    const { data: ticketImages } = await supabase
+    const { data: ticketImages } = await db
       .from('ticket_images')
       .select('id')
       .eq('ticket_id', ticket.id);
@@ -507,9 +540,24 @@ async function generateAIReply(ticket, incomingMessage) {
     ? 'foto lampu indikator modem dan nomor SN di bagian belakang sudah kami kirimkan di atas ya Kak'
     : 'untuk foto saat ini belum dapat kami lampirkan';
 
-  const defaultSafeReply = `Baik ${csSalutation}, kendala ${ticket.complaint || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
+  const defaultSafeReply =
+    ticketCategory === 'ubah_data'
+      ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${ticket.complaint || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
+      : ticketCategory === 'fix_billing'
+      ? `Baik ${csSalutation}, kendala penyesuaian/sinkronisasi billing pelanggan sesuai rincian (${ticket.complaint || 'fix billing'}). Untuk ${contactInfo}. Mohon bantuannya untuk dicek dan ditindaklanjuti ya Kak. Terima kasih.`
+      : `Baik ${csSalutation}, kendala ${ticket.complaint || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
 
-  const prompt = `Kamu adalah PELAPOR / KONSUMEN (Pelanggan) yang sedang chat ke Customer Service (CS) ICONNET untuk meminta bantuan perbaikan gangguan internet pelanggan kita "${ticket.name}".
+  const categoryGuidance =
+    ticketCategory === 'ubah_data'
+      ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).`
+      : ticketCategory === 'fix_billing'
+      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian kendala billing & tanggal bayar terakhir pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).`
+      : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
+   - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
+   - Kondisi modem: Jawab "${statusIndikatorText}".
+   - Apakah sudah restart modem: Jawab "sudah dicoba matikan dan restart modem selama beberapa menit namun kendala tetap sama".`;
+
+  const prompt = `Kamu adalah PELAPOR / KONSUMEN (Pelanggan) yang sedang chat ke Customer Service (CS) ICONNET untuk meminta bantuan pelanggan kita "${ticket.name}".
 
 ATURAN PALING KRUSIAL:
 1. KAMU ADALAH PELANGGAN / PELAPOR, BUKAN CS ICONNET!
@@ -520,17 +568,14 @@ ATURAN PALING KRUSIAL:
 2. LAWAN BICARAMU ADALAH CS ICONNET:
    - Sapa CS dengan: "${csSalutation}".
 3. TUGASMU ADALAH MEMBERIKAN DATA PELANGGAN:
-   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan nomor kontak alternatif: ${ticket.alt_phone ? `Jawab "ada nomor alternatif di ${ticket.alt_phone} dan nomor utama di ${ticket.phone}"` : `Jawab "tidak ada nomor alternatif, hanya ada nomor utama terdaftar di ${ticket.phone || '-'}"`}.
-   - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
-   - Kondisi modem: Jawab "${statusIndikatorText}".
-   - Apakah sudah restart modem: Jawab "sudah dicoba matikan dan restart modem selama beberapa menit namun kendala tetap sama".
-   - Selalu akhiri dengan: "Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih."
+${categoryGuidance}
+   - Selalu akhiri dengan: "Mohon bantuannya untuk diproses lebih lanjut ya Kak. Terima kasih."
 
 4. PENUTUPAN TIKET:
    - Jika CS SUDAH MEMBERIKAN NOMOR TIKET RESMI (misal 8 karakter seperti "R2J9KM3E" atau "IN..."):
      Set is_closing: true, ticket_number: "[KODE_TIKET]", dan jawab: "Baik ${csSalutation}, terima kasih banyak atas bantuannya. ${timeContext.greeting}!"
-   - Jika CS menginfokan gangguan massal / terisolir / perbaikan sistem:
+   - Jika CS menginfokan gangguan massal / terisolir / perbaikan sistem / perubahan sudah diproses:
      Set is_closing: true, ticket_number: "[Keterangan]", dan beri ucapan terima kasih penutup.
    - JIKA BELUM ADA NOMOR TIKET: DILARANG set is_closing: true dan DILARANG mengirim salam penutup!
 
@@ -539,8 +584,8 @@ DATA PELANGGAN KITA:
 - ID Pelanggan: ${ticket.customer_id}
 - No Telepon: ${ticket.phone || '-'}
 - No Telepon Alternatif: ${ticket.alt_phone || 'Tidak Ada'}
-- Keluhan: ${ticket.complaint}
-- Kondisi Indikator Modem: ${statusIndikatorText}
+- Keluhan / Permintaan: ${ticket.complaint}
+- Kondisi Indikator Modem: ${ticketCategory === 'gangguan' ? statusIndikatorText : 'Tidak relevan (bukan gangguan fisik)'}
 - Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}
 
 KELUARAN HANYA JSON VALID:
@@ -665,109 +710,51 @@ KELUARAN HANYA JSON VALID:
   }
 }
 
-// Pastikan User Terautentikasi di Supabase
+// Pastikan User Terautentikasi di Neon Auth (Cloudflare Workers /api/auth)
 async function ensureAuthenticated() {
-  if (serviceRoleKey) {
-    console.log('[AUTH] Menggunakan SUPABASE_SERVICE_ROLE_KEY.');
-    await syncRemoteConfig();
-    return;
-  }
-
-  const sessionFile = path.resolve(__dirname, '.session.json');
-
-  const writeSessionSafe = (sess, email) => {
-    const tmpFile = `${sessionFile}.${process.pid}.tmp`;
-    fs.writeFileSync(
-      tmpFile,
-      JSON.stringify(
-        {
-          access_token: sess.access_token,
-          refresh_token: sess.refresh_token,
-          user: email,
-        },
-        null,
-        2
-      )
-    );
-    fs.renameSync(tmpFile, sessionFile);
-  };
-
-  if (fs.existsSync(sessionFile)) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      let sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
-      if (sessionData?.refresh_token) {
-        for (let attempt = 1; attempt <= 5; attempt++) {
-          sessionData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
-          const { data, error } = await supabase.auth.setSession({
-            access_token: sessionData.access_token,
-            refresh_token: sessionData.refresh_token,
-          });
-          if (!error && data?.user) {
-            myUserEmail = data.user.email;
-            console.log(`[AUTH] Sesi tersimpan aktif untuk: ${data.user.email}`);
-            await syncRemoteConfig();
-            return;
-          }
-
-          // Coba refreshToken eksplisit jika access_token kadaluarsa setelah device mati lama
-          const { data: refData, error: refErr } = await supabase.auth.refreshSession({
-            refresh_token: sessionData.refresh_token,
-          });
-          if (!refErr && refData?.user && refData?.session) {
-            myUserEmail = refData.user.email;
-            writeSessionSafe(refData.session, refData.user.email);
-            console.log(`[AUTH] Sesi diperbarui otomatis setelah restart untuk: ${refData.user.email}`);
-            await syncRemoteConfig();
-            return;
-          }
-
-          // Jika window bot lain baru saja memperbarui .session.json pada detik yang sama, pakai token baru tersebut
-          try {
-            await new Promise((r) => setTimeout(r, 400));
-            const latestData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
-            if (latestData?.refresh_token && latestData.refresh_token !== sessionData.refresh_token) {
-              const { data: syncData, error: syncErr } = await supabase.auth.setSession({
-                access_token: latestData.access_token,
-                refresh_token: latestData.refresh_token,
-              });
-              if (!syncErr && syncData?.user) {
-                myUserEmail = syncData.user.email;
-                console.log(`[AUTH] Sesi tersinkron dari jendela bot aktif: ${syncData.user.email}`);
-                await syncRemoteConfig();
-                return;
-              }
-            }
-          } catch { }
-
-          const errMsg = (refErr?.message || error?.message || '').toLowerCase();
-          const isTransientNetwork =
-            errMsg.includes('fetch') ||
-            errMsg.includes('network') ||
-            errMsg.includes('timeout') ||
-            errMsg.includes('econn') ||
-            errMsg.includes('enotfound');
-
-          if (isTransientNetwork && attempt < 5) {
-            console.log(`[AUTH] Menunggu koneksi internet pulih (percobaan ${attempt}/5)...`);
-            await new Promise((r) => setTimeout(r, 3000));
-            continue;
-          }
-
-          console.log(`[AUTH] Sesi tersimpan sudah kedaluwarsa (${refErr?.message || error?.message}). Memerlukan login ulang...`);
-          try {
-            fs.unlinkSync(sessionFile);
-          } catch { }
-          break;
-        }
+      const restored = await cloud.restoreSession();
+      if (restored.ok) {
+        myUserEmail = restored.email || cloud.getCachedUserEmail();
+        console.log(`[AUTH] Sesi Neon Auth aktif untuk: ${myUserEmail || 'Petugas Piket'}`);
+        await syncRemoteConfig();
+        return;
       }
-    } catch { }
+
+      if (restored.reason === 'legacy_supabase') {
+        console.log('[AUTH] Sesi Supabase lama terdeteksi. Membersihkan sesi untuk login ulang ke akun Cloudflare/Neon...');
+        cloud.clearSessionFile();
+        break;
+      }
+
+      if (restored.reason === 'missing') {
+        break;
+      }
+
+      console.log(`[AUTH] Sesi Neon Auth kedaluwarsa (${restored.reason}). Memerlukan login ulang...`);
+      cloud.clearSessionFile();
+      break;
+    } catch (err) {
+      const msg = (err?.message || '').toLowerCase();
+      const isTransient =
+        msg.includes('fetch') || msg.includes('network') || msg.includes('timeout') || msg.includes('econn');
+      if (isTransient && attempt < 5) {
+        console.log(`[AUTH] Menunggu koneksi internet pulih (percobaan ${attempt}/5)...`);
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      cloud.clearSessionFile();
+      break;
+    }
   }
 
   console.log('\n======================================================');
-  console.log('  SETUP PERANGKAT BARU: LOGIN SISTEM PIKET');
+  console.log('  SETUP PERANGKAT BARU: LOGIN SISTEM PIKET (CLOUDFLARE)');
   console.log('======================================================');
-  console.log('Konfigurasi .env & Kunci AI akan otomatis diunduh dari server.');
-  console.log('Masukkan akun login Absensi Piket Anda (cukup 1 kali):');
+  console.log('Konfigurasi .env & Kunci AI akan otomatis diunduh dari server Neon.');
+  console.log('Masukkan Email & Password akun web Absensi Piket Anda (cukup 1 kali):');
+  console.log('(Catatan: Jika akun Anda pakai Login Google, buat password dulu di menu Web -> Profil Saya -> Keamanan & Password Akun)');
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
@@ -776,32 +763,15 @@ async function ensureAuthenticated() {
   const password = await ask('Password: ');
   rl.close();
 
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email: email.trim(),
-    password: password.trim(),
-  });
-
-  if (error || !data?.session) {
-    console.error('❌ Gagal login Supabase:', error?.message || 'Kredensial tidak valid');
+  try {
+    const sessionObj = await cloud.signInWithEmailPassword(email, password);
+    myUserEmail = sessionObj.user;
+    console.log(`✓ Berhasil login Neon Auth sebagai: ${myUserEmail}\n`);
+    await syncRemoteConfig();
+  } catch (err) {
+    console.error('❌ Gagal login Neon Auth:', err?.message || 'Kredensial tidak valid');
     process.exit(1);
   }
-
-  myUserEmail = data.user.email;
-  fs.writeFileSync(
-    sessionFile,
-    JSON.stringify(
-      {
-        access_token: data.session.access_token,
-        refresh_token: data.session.refresh_token,
-        user: data.user.email,
-      },
-      null,
-      2
-    )
-  );
-
-  console.log(`✓ Berhasil login sebagai: ${data.user.email}\n`);
-  await syncRemoteConfig();
 }
 
 // Luncurkan Browser Chrome (tahan terhadap sisa lockfile akibat laptop mati mendadak)
@@ -1058,8 +1028,8 @@ async function dispatchTicket(ticket) {
     openingSent = true;
     console.log('   ✓ Teks pesan terkirim.');
 
-    // Upload foto keluhan jika ada
-    const { data: images } = await supabase
+    // Upload foto keluhan jika ada (data di Neon, file gambar fisik tetap di Supabase Storage bucket ticket-images)
+    const { data: images } = await db
       .from('ticket_images')
       .select('*')
       .eq('ticket_id', ticket.id);
@@ -1070,7 +1040,7 @@ async function dispatchTicket(ticket) {
       try {
         for (let i = 0; i < images.length; i++) {
           const img = images[i];
-          const { data: fileData, error: downloadError } = await supabase.storage
+          const { data: fileData, error: downloadError } = await storageClient
             .from('ticket-images')
             .download(img.storage_path);
 
@@ -1135,10 +1105,10 @@ async function dispatchTicket(ticket) {
         updated_at: now,
       };
 
-    await supabase.from('tickets').update(updatePayload).eq('id', ticket.id);
+    await db.from('tickets').update(updatePayload).eq('id', ticket.id);
     await broadcastTicketEvent('update', ticket.id);
 
-    await supabase.from('ticket_messages').insert({
+    await db.from('ticket_messages').insert({
       ticket_id: ticket.id,
       direction: 'out',
       sender: 'admin',
@@ -1161,7 +1131,7 @@ async function dispatchTicket(ticket) {
             updated_at: new Date().toISOString(),
           }
           : { status: 'queued', started_at: null, updated_at: new Date().toISOString() };
-        await supabase.from('tickets').update(releasePayload).eq('id', ticket.id);
+        await db.from('tickets').update(releasePayload).eq('id', ticket.id);
         await broadcastTicketEvent('update', ticket.id);
         console.log(`↩️ [ROLLBACK] Tiket "${ticket.name}" dikembalikan ke antrean karena gagal kirim.`);
       } catch { }
@@ -1172,7 +1142,7 @@ async function dispatchTicket(ticket) {
 // Kirim pesan manual yang diketik admin di Web Dashboard ke DM Instagram
 async function sendPendingOutboundMessages(page, activeTicket) {
   try {
-    const { data: pendingMsgs } = await supabase
+    const { data: pendingMsgs } = await db
       .from('ticket_messages')
       .select('*')
       .eq('ticket_id', activeTicket.id)
@@ -1189,7 +1159,7 @@ async function sendPendingOutboundMessages(page, activeTicket) {
 
       try {
         // Klaim secara atomik di database: hanya proses jika ig_mid masih 'pending%'
-        const { data: claimed, error: claimErr } = await supabase
+        const { data: claimed, error: claimErr } = await db
           .from('ticket_messages')
           .update({ ig_mid: `sending_${msg.id}` })
           .eq('id', msg.id)
@@ -1203,7 +1173,7 @@ async function sendPendingOutboundMessages(page, activeTicket) {
         console.log(`\n📤 [KIRIM MANUAL WEB -> IG] Mengirim pesan admin ke DM Instagram: "${msg.body}"`);
         await sendMessageToDirectThread(page, msg.body);
 
-        await supabase
+        await db
           .from('ticket_messages')
           .update({ ig_mid: `sent_${msg.id}` })
           .eq('id', msg.id);
@@ -1626,7 +1596,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
   }
 
-  const { data: ticketDbMsgs } = await supabase
+  const { data: ticketDbMsgs } = await db
     .from('ticket_messages')
     .select('direction, body')
     .eq('ticket_id', activeTicket.id)
@@ -1756,7 +1726,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     if (item.direction === 'out') {
       if (options.syncManualOut !== false && !outBodies.has(normM)) {
         console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
-        await supabase.from('ticket_messages').insert({
+        await db.from('ticket_messages').insert({
           ticket_id: activeTicket.id,
           direction: 'out',
           sender: 'admin',
@@ -1841,7 +1811,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 
 async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
   if (!ticketId || !csBubbles || csBubbles.length === 0) return;
-  const { data: existingInMsgs } = await supabase
+  const { data: existingInMsgs } = await db
     .from('ticket_messages')
     .select('body')
     .eq('ticket_id', ticketId)
@@ -1855,7 +1825,7 @@ async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
     const norm = (bubble || '').replace(/\s+/g, ' ').trim();
     if (!norm || existingNormSet.has(norm)) continue;
 
-    await supabase.from('ticket_messages').insert({
+    await db.from('ticket_messages').insert({
       ticket_id: ticketId,
       direction: 'in',
       sender: 'iconnet',
@@ -1893,7 +1863,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
 
   pushAnchor(closingText, 'out');
   try {
-    const { data: existingDbMsgs } = await supabase
+    const { data: existingDbMsgs } = await db
       .from('ticket_messages')
       .select('direction, body, ig_mid')
       .eq('ticket_id', activeTicketId)
@@ -1927,7 +1897,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
     // Periksa berkala (~12 detik) apakah tiket diselesaikan/dilepas manual dari Web Dashboard
     if (loopCount % 3 === 0) {
       try {
-        const { data: ticketNow } = await supabase
+        const { data: ticketNow } = await db
           .from('tickets')
           .select('status, runner_ig_id')
           .eq('id', activeTicketId)
@@ -2047,7 +2017,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
           const followUpMsg = `Sudah tidak ada Kak, sudah cukup. Terima kasih banyak atas bantuannya!`;
           console.log(`💬 [JAWAB KONFIRMASI CS] CS menanyakan bantuan lain. Menjawab 1x: "${followUpMsg}"`);
           await sendMessageToDirectThread(page, followUpMsg);
-          await supabase.from('ticket_messages').insert({
+          await db.from('ticket_messages').insert({
             ticket_id: activeTicketId,
             direction: 'out',
             sender: 'ai',
@@ -2088,7 +2058,7 @@ async function handleQueueWaitReminderIfDue(page, activeTicket) {
 
   let waitMinutes = queueWaitReminderMinutes;
   try {
-    const { data: waitSetting } = await supabase
+    const { data: waitSetting } = await db
       .from('ticketing_settings')
       .select('value')
       .eq('key', 'queue_wait_reminder_minutes')
@@ -2101,7 +2071,7 @@ async function handleQueueWaitReminderIfDue(page, activeTicket) {
 
   if (!Number.isFinite(waitMinutes) || waitMinutes <= 0) return;
 
-  const { data: msgs } = await supabase
+  const { data: msgs } = await db
     .from('ticket_messages')
     .select('direction, body, ig_mid, created_at')
     .eq('ticket_id', activeTicket.id)
@@ -2161,7 +2131,7 @@ async function handleQueueWaitReminderIfDue(page, activeTicket) {
 
   try {
     await sendMessageToDirectThread(page, waitReplyText);
-    await supabase.from('ticket_messages').insert({
+    await db.from('ticket_messages').insert({
       ticket_id: activeTicket.id,
       direction: 'out',
       sender: 'ai',
@@ -2212,7 +2182,7 @@ async function syncActiveChat(activeTicket) {
 
     if (directOutcome && directOutcome.value !== activeTicket.ticket_number) {
       console.log(`\n🎉 [OUTPUT TERDETEKSI] "${directOutcome.value}" (Tipe: ${directOutcome.type})`);
-      await supabase
+      await db
         .from('tickets')
         .update({ ticket_number: directOutcome.value, updated_at: new Date().toISOString() })
         .eq('id', activeTicket.id);
@@ -2229,7 +2199,7 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n🎉 [TIKET RESMI DIDAPATKAN] Tiket "${activeTicket.name}" mendapatkan nomor tiket resmi: ${confirmedNumber}`);
 
       // Cek apakah kita BENAR-BENAR sudah pernah mengirimkan salam penutup akhir (JANGAN cocokkan "terima kasih" dari jawaban tengah!)
-      const { data: outMsgs } = await supabase
+      const { data: outMsgs } = await db
         .from('ticket_messages')
         .select('body, ig_mid, created_at')
         .eq('ticket_id', activeTicket.id)
@@ -2275,7 +2245,7 @@ async function syncActiveChat(activeTicket) {
           console.log(`💬 [KIRIM SALAM PENUTUP] Mengirim salam penutup resmi ke Instagram: "${closingText}"`);
           try {
             await sendMessageToDirectThread(page, closingText);
-            await supabase.from('ticket_messages').insert({
+            await db.from('ticket_messages').insert({
               ticket_id: activeTicket.id,
               direction: 'out',
               sender: 'ai',
@@ -2298,7 +2268,7 @@ async function syncActiveChat(activeTicket) {
       }
 
       const now = new Date().toISOString();
-      await supabase
+      await db
         .from('tickets')
         .update({
           status: 'ticket_issued',
@@ -2311,7 +2281,7 @@ async function syncActiveChat(activeTicket) {
       await broadcastTicketEvent('update', activeTicket.id);
 
       if (!multiBotSchemaReady) {
-        await supabase
+        await db
           .from('ticketing_settings')
           .delete()
           .eq('key', 'pending_ai_reply');
@@ -2329,7 +2299,7 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n📌 [RESOLUSI NON-TIKET] Terdeteksi status khusus: "${directOutcome.value}"`);
 
       // Cek apakah kita BENAR-BENAR sudah mengirim ucapan penutup resolusi (JANGAN cocokkan "terima kasih" biasa!)
-      const { data: outMsgs } = await supabase
+      const { data: outMsgs } = await db
         .from('ticket_messages')
         .select('body, ig_mid')
         .eq('ticket_id', activeTicket.id)
@@ -2367,7 +2337,7 @@ async function syncActiveChat(activeTicket) {
         console.log(`💬 [KIRIM BALASAN RESOLUSI] Mengirim balasan ke CS: "${replyMsg}"`);
         try {
           await sendMessageToDirectThread(page, replyMsg);
-          await supabase.from('ticket_messages').insert({
+          await db.from('ticket_messages').insert({
             ticket_id: activeTicket.id,
             direction: 'out',
             sender: 'ai',
@@ -2383,7 +2353,7 @@ async function syncActiveChat(activeTicket) {
       }
 
       const now = new Date().toISOString();
-      await supabase
+      await db
         .from('tickets')
         .update({
           status: 'closed',
@@ -2395,7 +2365,7 @@ async function syncActiveChat(activeTicket) {
       await broadcastTicketEvent('update', activeTicket.id);
 
       if (!multiBotSchemaReady) {
-        await supabase
+        await db
           .from('ticketing_settings')
           .delete()
           .eq('key', 'pending_ai_reply');
@@ -2437,7 +2407,7 @@ async function syncActiveChat(activeTicket) {
       const finalStatus = isActualTicket ? 'ticket_issued' : 'closed';
       const finalOutcome = resolvedNumber || 'Sesi Diakhiri CS (Selesai)';
 
-      await supabase
+      await db
         .from('tickets')
         .update({
           status: finalStatus,
@@ -2450,7 +2420,7 @@ async function syncActiveChat(activeTicket) {
       await broadcastTicketEvent('update', activeTicket.id);
 
       if (!multiBotSchemaReady) {
-        await supabase
+        await db
           .from('ticketing_settings')
           .delete()
           .eq('key', 'pending_ai_reply');
@@ -2496,7 +2466,7 @@ async function syncActiveChat(activeTicket) {
         console.log(`   Draf Balasan AI: "${aiReply.text}"`);
 
         // Periksa apakah Mode Monitoring Aktif
-        const { data: monSetting } = await supabase
+        const { data: monSetting } = await db
           .from('ticketing_settings')
           .select('value')
           .eq('key', 'ai_monitoring_enabled')
@@ -2526,7 +2496,7 @@ async function syncActiveChat(activeTicket) {
           };
 
           if (multiBotSchemaReady) {
-            const { error: draftErr } = await supabase
+            const { error: draftErr } = await db
               .from('tickets')
               .update({
                 status: 'needs_admin',
@@ -2537,23 +2507,29 @@ async function syncActiveChat(activeTicket) {
 
             if (draftErr) {
               // Fallback jika kolom pending_ai_reply belum dimigrasi
-              await supabase.from('ticketing_settings').upsert({
-                key: 'pending_ai_reply',
-                value: draftPayload,
-                updated_at: nowIso,
-              });
-              await supabase
+              await db.from('ticketing_settings').upsert(
+                {
+                  key: 'pending_ai_reply',
+                  value: draftPayload,
+                  updated_at: nowIso,
+                },
+                { onConflict: 'key' }
+              );
+              await db
                 .from('tickets')
                 .update({ status: 'needs_admin', updated_at: nowIso })
                 .eq('id', activeTicket.id);
             }
           } else {
-            await supabase.from('ticketing_settings').upsert({
-              key: 'pending_ai_reply',
-              value: draftPayload,
-              updated_at: nowIso,
-            });
-            await supabase
+            await db.from('ticketing_settings').upsert(
+              {
+                key: 'pending_ai_reply',
+                value: draftPayload,
+                updated_at: nowIso,
+              },
+              { onConflict: 'key' }
+            );
+            await db
               .from('tickets')
               .update({ status: 'needs_admin', updated_at: nowIso })
               .eq('id', activeTicket.id);
@@ -2567,14 +2543,14 @@ async function syncActiveChat(activeTicket) {
           await sendMessageToDirectThread(page, aiReply.text);
 
           // Rekam ke ticket_messages dan update ai_turns
-          await supabase.from('ticket_messages').insert({
+          await db.from('ticket_messages').insert({
             ticket_id: activeTicket.id,
             direction: 'out',
             sender: 'ai',
             body: aiReply.text,
           });
 
-          await supabase
+          await db
             .from('tickets')
             .update({
               ai_turns: (activeTicket.ai_turns || 0) + 1,
@@ -2596,7 +2572,7 @@ async function syncActiveChat(activeTicket) {
 
           if (detectedOutcome && detectedOutcome !== activeTicket.ticket_number) {
             console.log(`🎉 [OUTPUT / KESIMPULAN TIKET] Terdeteksi Output: "${detectedOutcome}"!`);
-            await supabase
+            await db
               .from('tickets')
               .update({ ticket_number: detectedOutcome })
               .eq('id', activeTicket.id);
@@ -2610,7 +2586,7 @@ async function syncActiveChat(activeTicket) {
             const isActualTicket = detectedOutcome && /^[A-Z0-9]{8}$/.test(detectedOutcome);
             const finalStatus = isActualTicket ? 'ticket_issued' : 'closed';
 
-            await supabase
+            await db
               .from('tickets')
               .update({
                 status: finalStatus,
@@ -2622,7 +2598,7 @@ async function syncActiveChat(activeTicket) {
               .eq('id', activeTicket.id);
 
             if (!multiBotSchemaReady) {
-              await supabase
+              await db
                 .from('ticketing_settings')
                 .delete()
                 .eq('key', 'pending_ai_reply');
@@ -2639,74 +2615,11 @@ async function syncActiveChat(activeTicket) {
   }
 }
 
-// Verifikasi & Refresh Sesi Supabase Berkala (aman untuk multi-window yang berbagi .session.json)
+// Verifikasi & Refresh Token Neon Auth Berkala (aman untuk multi-window yang berbagi .session.json)
 async function checkAndRefreshSession() {
-  if (serviceRoleKey) return true;
-
   try {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (session && session.expires_at) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      // Jika token masih berlaku lebih dari 60 detik, sesi aman
-      if (session.expires_at - nowSec > 60) {
-        return true;
-      }
-    }
-
-    const sessionFile = path.resolve(__dirname, '.session.json');
-    if (!fs.existsSync(sessionFile)) return false;
-
-    const fileData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
-    if (!fileData?.refresh_token) return false;
-
-    // Jika window bot lain sudah me-refresh token terlebih dahulu, cukup muat ulang dari .session.json
-    if (fileData.access_token && (!session || fileData.access_token !== session.access_token)) {
-      const { data: synced, error: syncErr } = await supabase.auth.setSession({
-        access_token: fileData.access_token,
-        refresh_token: fileData.refresh_token,
-      });
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (!syncErr && synced?.session?.expires_at && synced.session.expires_at - nowSec > 60) {
-        return true;
-      }
-    }
-
-    const { data, error } = await supabase.auth.refreshSession({
-      refresh_token: fileData.refresh_token,
-    });
-
-    if (error || !data?.session) {
-      // Cek lagi apakah jendela lain baru saja menulis token baru saat kita memanggil refreshSession
-      try {
-        const latestData = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
-        if (latestData?.refresh_token && latestData.refresh_token !== fileData.refresh_token) {
-          const { data: retrySynced, error: retryErr } = await supabase.auth.setSession({
-            access_token: latestData.access_token,
-            refresh_token: latestData.refresh_token,
-          });
-          if (!retryErr && retrySynced?.session) {
-            return true;
-          }
-        }
-      } catch { }
-      return false;
-    }
-
-    const tmpFile = `${sessionFile}.${process.pid}.tmp`;
-    fs.writeFileSync(
-      tmpFile,
-      JSON.stringify(
-        {
-          access_token: data.session.access_token,
-          refresh_token: data.session.refresh_token,
-          user: data.session.user.email,
-        },
-        null,
-        2
-      )
-    );
-    fs.renameSync(tmpFile, sessionFile);
-    return true;
+    const token = await cloud.getAccessToken();
+    return Boolean(token);
   } catch {
     return false;
   }
@@ -2718,23 +2631,25 @@ let currentActiveTicketId = null;
 
 async function syncWorkerAndCheckConflict(activeTicketId = null) {
   try {
-    const { data: { session } } = await supabase.auth.getSession();
-    myUserEmail = (session?.user?.email || 'Petugas Piket').trim();
+    myUserEmail = (cloud.getCachedUserEmail() || myUserEmail || 'Petugas Piket').trim();
     const nowIso = new Date().toISOString();
 
     // Update legacy heartbeat untuk kompatibilitas mundur
     try {
-      await supabase.from('ticketing_settings').upsert({
-        key: 'bot_runner_heartbeat',
-        value: {
-          online: true,
-          user_email: myUserEmail,
-          hostname: os.hostname(),
-          ig_username: myIgUsername,
-          timestamp: nowIso,
+      await db.from('ticketing_settings').upsert(
+        {
+          key: 'bot_runner_heartbeat',
+          value: {
+            online: true,
+            user_email: myUserEmail,
+            hostname: os.hostname(),
+            ig_username: myIgUsername,
+            timestamp: nowIso,
+          },
+          updated_at: nowIso,
         },
-        updated_at: nowIso,
-      });
+        { onConflict: 'key' }
+      );
     } catch { }
 
     if (!multiBotSchemaReady) {
@@ -2748,7 +2663,7 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
     // 1. Cek apakah ada worker LAIN yang masih online (< 45 detik terakhir) memakai Akun IG yang SAMA
     //    (1 email petugas diperbolehkan menjalankan lebih dari 1 akun IG berbeda secara paralel)
     const thresholdIso = new Date(Date.now() - 45000).toISOString();
-    const { data: activeOthers, error: checkErr } = await supabase
+    const { data: activeOthers, error: checkErr } = await db
       .from('bot_workers')
       .select('bot_id, ig_user_id, ig_username, user_email, hostname, last_heartbeat')
       .eq('status', 'online')
@@ -2756,11 +2671,11 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
       .neq('bot_id', MY_BOT_ID);
 
     if (checkErr) {
-      // Jika tabel bot_workers belum dibuat di Supabase, fallback mulus ke mode single-bot tanpa crash
+      // Jika tabel bot_workers belum dibuat di Neon, fallback mulus ke mode single-bot tanpa crash
       if (checkErr.code === '42P01' || (checkErr.message || '').includes('bot_workers')) {
         if (multiBotSchemaReady) {
           multiBotSchemaReady = false;
-          logEvent('\nℹ️ [INFO] Tabel bot_workers belum dimigrasi di Supabase. Menjalankan mode kompatibilitas single-bot.');
+          logEvent('\nℹ️ [INFO] Tabel bot_workers belum tersedia di Neon. Menjalankan mode kompatibilitas single-bot.');
         }
         return { ok: true };
       }
@@ -2773,16 +2688,19 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
     if (igConflict) {
       // Tandai diri sendiri paused agar tidak mengambil tiket
       try {
-        await supabase.from('bot_workers').upsert({
-          bot_id: MY_BOT_ID,
-          ig_user_id: myIgUserId,
-          ig_username: myIgUsername,
-          user_email: myUserEmail,
-          hostname: os.hostname(),
-          active_ticket_id: null,
-          status: 'paused',
-          last_heartbeat: nowIso,
-        });
+        await db.from('bot_workers').upsert(
+          {
+            bot_id: MY_BOT_ID,
+            ig_user_id: myIgUserId,
+            ig_username: myIgUsername,
+            user_email: myUserEmail,
+            hostname: os.hostname(),
+            active_ticket_id: null,
+            status: 'paused',
+            last_heartbeat: nowIso,
+          },
+          { onConflict: 'bot_id' }
+        );
       } catch { }
 
       const igLabel = myIgUsername ? `@${myIgUsername}` : `ID ${myIgUserId}`;
@@ -2798,16 +2716,19 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
 
     // Tidak ada bentrok -> daftarkan / perbarui status online worker ini
     lastConflictLog = '';
-    await supabase.from('bot_workers').upsert({
-      bot_id: MY_BOT_ID,
-      ig_user_id: myIgUserId,
-      ig_username: myIgUsername,
-      user_email: myUserEmail,
-      hostname: os.hostname(),
-      active_ticket_id: activeTicketId,
-      status: 'online',
-      last_heartbeat: nowIso,
-    });
+    await db.from('bot_workers').upsert(
+      {
+        bot_id: MY_BOT_ID,
+        ig_user_id: myIgUserId,
+        ig_username: myIgUsername,
+        user_email: myUserEmail,
+        hostname: os.hostname(),
+        active_ticket_id: activeTicketId,
+        status: 'online',
+        last_heartbeat: nowIso,
+      },
+      { onConflict: 'bot_id' }
+    );
 
     return { ok: true };
   } catch {
@@ -2819,7 +2740,7 @@ async function setWorkerOffline() {
   try {
     const nowIso = new Date().toISOString();
     if (multiBotSchemaReady) {
-      await supabase
+      await db
         .from('bot_workers')
         .update({
           status: 'offline',
@@ -2828,98 +2749,62 @@ async function setWorkerOffline() {
         })
         .eq('bot_id', MY_BOT_ID);
     }
-    await supabase.from('ticketing_settings').upsert({
-      key: 'bot_runner_heartbeat',
-      value: {
-        online: false,
-        user_email: myUserEmail || 'Petugas Piket',
-        hostname: os.hostname(),
-        timestamp: nowIso,
+    await db.from('ticketing_settings').upsert(
+      {
+        key: 'bot_runner_heartbeat',
+        value: {
+          online: false,
+          user_email: myUserEmail || 'Petugas Piket',
+          hostname: os.hostname(),
+          timestamp: nowIso,
+        },
+        updated_at: nowIso,
       },
-      updated_at: nowIso,
-    });
+      { onConflict: 'key' }
+    );
   } catch { }
 }
 
-// Pasang listener realtime agar respon manual admin dari Web langsung terkirim seketika
-// KHUSUS untuk tiket milik bot/akun IG ini saja!
+// Pasang listener broadcast Web -> Bot (Supabase Broadcast Channel) agar respon admin langsung dipicu
+// sementara polling Neon 4 detik tetap berjalan sebagai pengaman utama.
 function setupRealtimeOutboundListener() {
   try {
-    supabase
-      .channel(`bot-runner-outbound-${MY_BOT_ID}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'ticket_messages',
-          filter: 'direction=eq.out',
-        },
-        async (payload) => {
-          const msg = payload.new;
-          if (msg && msg.sender === 'admin' && typeof msg.ig_mid === 'string' && msg.ig_mid.startsWith('pending')) {
-            if (currentlySendingMsgIds.has(msg.id)) return;
-            currentlySendingMsgIds.add(msg.id);
+    realtimeClient
+      .channel('tickets-realtime-feed')
+      .on('broadcast', { event: 'ticket_changed' }, async (msg) => {
+        try {
+          if (lastConflictLog || !currentActiveTicketId) return;
+          const payload = msg?.payload;
+          if (payload?.ticketId && payload.ticketId !== currentActiveTicketId) return;
 
-            try {
-              // Pastikan tiket ini memang milik akun IG bot ini (anti-salah kirim antar laptop!)
-              if (multiBotSchemaReady && myIgUserId && msg.ticket_id) {
-                const { data: ticketRow } = await supabase
-                  .from('tickets')
-                  .select('id, runner_ig_id')
-                  .eq('id', msg.ticket_id)
-                  .maybeSingle();
+          const { data: activeTicket } = await db
+            .from('tickets')
+            .select('*')
+            .eq('id', currentActiveTicketId)
+            .maybeSingle();
 
-                if (ticketRow && ticketRow.runner_ig_id && ticketRow.runner_ig_id !== myIgUserId) {
-                  return; // Tiket ini milik bot/akun IG lain, abaikan!
-                }
-              }
-
-              // Jangan kirim jika bot sedang dijeda akibat bentrok akun
-              if (lastConflictLog) return;
-
-              // Klaim secara atomik di database: hanya proses jika ig_mid masih 'pending%'
-              const { data: claimed, error: claimErr } = await supabase
-                .from('ticket_messages')
-                .update({ ig_mid: `sending_${msg.id}` })
-                .eq('id', msg.id)
-                .like('ig_mid', 'pending%')
-                .select('id');
-
-              if (claimErr || !claimed || claimed.length === 0) {
-                return; // Sudah diklaim oleh polling loop
-              }
-
-              const page = await getDirectThreadPage();
-              if (page) {
-                console.log(`\n⚡ [REALTIME WEB -> IG] Mengirim pesan manual admin: "${msg.body}"`);
-                await sendMessageToDirectThread(page, msg.body);
-
-                await supabase
-                  .from('ticket_messages')
-                  .update({ ig_mid: `sent_${msg.id}` })
-                  .eq('id', msg.id);
-
-                console.log(`   ✓ Pesan admin berhasil diketikkan ke Instagram DM secara instan.`);
-              }
-            } catch (e) {
-              console.warn('⚠️ Realtime outbound tertunda, akan dikirim pada siklus periksa berikutnya:', e.message);
-            } finally {
-              currentlySendingMsgIds.delete(msg.id);
-            }
+          if (!activeTicket || !['in_conversation', 'needs_admin'].includes(activeTicket.status)) {
+            return;
           }
-        }
-      )
+          if (multiBotSchemaReady && myIgUserId && activeTicket.runner_ig_id && activeTicket.runner_ig_id !== myIgUserId) {
+            return;
+          }
+          const page = await getDirectThreadPage();
+          if (page) {
+            await sendPendingOutboundMessages(page, activeTicket);
+          }
+        } catch { }
+      })
       .subscribe();
   } catch (err) {
-    console.warn('⚠️ Gagal memasang realtime outbound listener:', err.message);
+    console.warn('⚠️ Gagal memasang realtime outbound broadcast listener:', err.message);
   }
 }
 
 // Cari tiket aktif milik akun IG bot ini
 async function findMyActiveTicket() {
   if (!multiBotSchemaReady || !myIgUserId) {
-    const { data } = await supabase
+    const { data } = await db
       .from('tickets')
       .select('*')
       .in('status', ['in_conversation', 'needs_admin'])
@@ -2930,7 +2815,7 @@ async function findMyActiveTicket() {
   }
 
   // 1. Cari tiket yang sudah terikat dengan akun IG ini (lanjut otomatis walau restart/pindah PC!)
-  const { data: ownTicket, error } = await supabase
+  const { data: ownTicket, error } = await db
     .from('tickets')
     .select('*')
     .in('status', ['in_conversation', 'needs_admin'])
@@ -2951,7 +2836,7 @@ async function findMyActiveTicket() {
   if (ownTicket) return ownTicket;
 
   // 2. Cek apakah ada tiket aktif lama tanpa runner_ig_id (transisi dari versi lama)
-  const { data: unclaimed } = await supabase
+  const { data: unclaimed } = await db
     .from('tickets')
     .select('*')
     .in('status', ['in_conversation', 'needs_admin'])
@@ -2962,7 +2847,7 @@ async function findMyActiveTicket() {
 
   if (unclaimed) {
     // Klaim secara atomik tiket aktif legacy yang belum bertuan
-    const { data: claimedLegacy } = await supabase
+    const { data: claimedLegacy } = await db
       .from('tickets')
       .update({
         runner_id: MY_BOT_ID,
@@ -2982,7 +2867,7 @@ async function findMyActiveTicket() {
 // Klaim secara atomik tiket queued berikutnya SEBELUM mengetik ke Instagram
 async function claimNextQueuedTicket() {
   // Hormati switch "Antrean Otomatis" dari Dashboard Web
-  const { data: autoQueueSetting } = await supabase
+  const { data: autoQueueSetting } = await db
     .from('ticketing_settings')
     .select('value')
     .eq('key', 'auto_queue_enabled')
@@ -2992,7 +2877,7 @@ async function claimNextQueuedTicket() {
     return null;
   }
 
-  const { data: candidates } = await supabase
+  const { data: candidates } = await db
     .from('tickets')
     .select('*')
     .eq('status', 'queued')
@@ -3007,7 +2892,7 @@ async function claimNextQueuedTicket() {
   for (const candidate of candidates) {
     if (multiBotSchemaReady && myIgUserId) {
       // KLAIM ATOMIK: hanya 1 bot yang berhasil mengubah status queued + runner_ig_id IS NULL
-      const { data: claimed, error: claimErr } = await supabase
+      const { data: claimed, error: claimErr } = await db
         .from('tickets')
         .update({
           status: 'in_conversation',
@@ -3033,7 +2918,7 @@ async function claimNextQueuedTicket() {
       }
       // Jika null berarti sudah diambil bot lain 1 milidetik lalu -> lanjut ke kandidat berikutnya
     } else {
-      const { data: claimed } = await supabase
+      const { data: claimed } = await db
         .from('tickets')
         .update({
           status: 'in_conversation',
@@ -3051,7 +2936,7 @@ async function claimNextQueuedTicket() {
   return null;
 }
 
-// Pemeriksaan & Pemicu Otomatis Rekapan Absensi Harian (Backup Cloud Vercel Cron)
+// Pemeriksaan & Pemicu Otomatis Rekapan Absensi Harian (Backup Cloudflare Workers Cron)
 let lastRecapCheckTime = 0;
 async function checkAndTriggerDailyAttendanceRecap() {
   if (Date.now() - lastRecapCheckTime < 60000) return; // Maksimal cek 1 menit sekali
@@ -3070,7 +2955,7 @@ async function checkAndTriggerDailyAttendanceRecap() {
     const todayWitaStr = `${yyyy}-${mm}-${dd}`;
 
     // 2. Baca pengaturan rekapan harian dari ticketing_settings
-    const { data: settingRow } = await supabase
+    const { data: settingRow } = await db
       .from('ticketing_settings')
       .select('value')
       .eq('key', 'daily_recap_email_settings')
@@ -3100,7 +2985,7 @@ async function checkAndTriggerDailyAttendanceRecap() {
     if (currentMinutes < targetMinutes) return;
 
     // Cek apakah hari ini tanggal merah
-    const { data: holidayData } = await supabase
+    const { data: holidayData } = await db
       .from('holidays')
       .select('name')
       .eq('holiday_date', todayWitaStr)
@@ -3112,9 +2997,8 @@ async function checkAndTriggerDailyAttendanceRecap() {
 
     logEvent(`\n[REKAP ABSEN] ⏰ Waktu pengiriman rekapan absen harian (${val.dailySendTime || '18:00'} WITA) tercapai! Memproses pengiriman...`);
 
-    const sess = await supabase.auth.getSession();
-    const token = sess?.data?.session?.access_token;
-    const endpoint = 'https://www.magang-iconnet.online/api/cron/send-recap';
+    const token = await cloud.getAccessToken();
+    const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/cron/send-recap`;
 
     const res = await fetch(endpoint, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -3140,7 +3024,7 @@ async function checkAndTriggerDailyAttendanceRecap() {
 // Pastikan tiket yang sedang berjalan (misal setelah device restart/nyala lagi) benar-benar sudah mengirim pesan pembuka
 async function ensureOpeningMessageSent(activeTicket) {
   try {
-    const { data: existingOut } = await supabase
+    const { data: existingOut } = await db
       .from('ticket_messages')
       .select('id')
       .eq('ticket_id', activeTicket.id)
@@ -3162,7 +3046,7 @@ async function ensureOpeningMessageSent(activeTicket) {
     }, activeTicket.customer_id);
 
     if (alreadyInIg) {
-      await supabase.from('ticket_messages').insert({
+      await db.from('ticket_messages').insert({
         ticket_id: activeTicket.id,
         direction: 'out',
         sender: 'admin',
@@ -3194,12 +3078,14 @@ async function startBotLoop() {
   }
 
   console.log('=======================================================');
-  console.log('   ICONNET AUTO-TICKET BOT RUNNER (MULTI-DEVICE POOL)  ');
+  console.log('   ICONNET AUTO-TICKET BOT RUNNER (CLOUDFLARE + NEON)   ');
   console.log('=======================================================');
   console.log(`[INFO] Bot ID       : ${MY_BOT_ID}`);
   console.log(`[INFO] Slot Profil  : ${SELECTED_PROFILE}`);
   console.log(`[INFO] Hostname     : ${os.hostname()}`);
-  console.log(`[INFO] Supabase URL : ${supabaseUrl}`);
+  console.log(`[INFO] Web / Auth   : ${cloud.siteUrl}`);
+  console.log(`[INFO] Neon Data API: ${cloud.neonDataApiUrl}`);
+  console.log(`[INFO] Storage URL  : ${cloud.supabaseUrl}`);
   console.log(`[INFO] Profil Chrome: ${profileDir}`);
   console.log(`[INFO] Lokasi Chrome: ${chromePath}`);
   console.log(`[INFO] Aturan Tunggu: WAJIB menunggu salam penutup resmi CS (peringatan >5 menit jika belum ditutup)\n`);
@@ -3221,7 +3107,7 @@ async function startBotLoop() {
 
   await syncWorkerAndCheckConflict(null);
   setupRealtimeOutboundListener();
-  console.log('[INFO] Bot siap memantau antrean & balasan AI (Mode Multi-Bot Aktif)...\n');
+  console.log('[INFO] Bot siap memantau antrean & balasan AI (Cloudflare + Neon Aktif)...\n');
 
   let isChecking = false;
   let isHeartbeatRunning = false;
@@ -3247,7 +3133,7 @@ async function startBotLoop() {
     try {
       const isAuthValid = await checkAndRefreshSession();
       if (!isAuthValid) {
-        updateStatusLine('⚠️ [SESI EXPIRED] Sesi login Supabase habis. Tutup dan buka kembali bot untuk login!');
+        updateStatusLine('⚠️ [SESI EXPIRED] Sesi login Neon Auth habis. Tutup dan buka kembali bot untuk login!');
         return;
       }
 

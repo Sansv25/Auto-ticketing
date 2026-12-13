@@ -14,10 +14,15 @@ if errorlevel 1 goto NO_NODE
 echo Node.js terdeteksi!
 cd /d "%~dp0"
 
-if not exist "node_modules\@supabase\supabase-js" (
-    echo Mengunduh dependensi awal bot - cukup sekali...
-    call npm install --omit=dev
-)
+if not exist "node_modules\@supabase\supabase-js" goto INSTALL_DEPS
+if not exist "node_modules\@neon\postgrest-js" goto INSTALL_DEPS
+goto DEPS_OK
+
+:INSTALL_DEPS
+echo Mengunduh dependensi bot ^(Neon & Supabase^) - cukup sekali...
+call npm install --omit=dev
+
+:DEPS_OK
 
 set "BOT_PROFILE="
 set "BOT_DISPLAY=Utama"

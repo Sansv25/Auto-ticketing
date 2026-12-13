@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "dependencies": {
+    "@neon/postgrest-js": "^0.3.0",
     "@supabase/supabase-js": "^2.49.1",
     "puppeteer-core": "^24.4.0"
   }
