@@ -820,18 +820,34 @@ let persistentPage = null;
 
 async function scrollChatToBottom(page) {
   try {
-    await page.evaluate(() => {
-      const scrollContainers = [
-        document.querySelector('div[role="grid"]'),
-        document.querySelector('div[role="main"] div[style*="overflow"]'),
-        ...Array.from(document.querySelectorAll('div')).filter(
-          (d) => d.scrollHeight > d.clientHeight && d.clientHeight > 150
-        ),
+    const didScroll = await page.evaluate(() => {
+      let scrolled = false;
+      const mainEl = document.querySelector('div[role="main"]') || document.body;
+      const candidates = [
+        mainEl.querySelector('div[role="grid"]'),
+        ...Array.from(mainEl.querySelectorAll('div')).filter((d) => {
+          if (d.closest('nav, aside, [role="navigation"], [role="complementary"]')) return false;
+          if (d.scrollHeight <= d.clientHeight + 2 || d.clientHeight < 150) return false;
+          const ov = window.getComputedStyle(d).overflowY;
+          return ov === 'auto' || ov === 'scroll' || d.getAttribute('role') === 'grid';
+        }),
       ];
-      for (const c of scrollContainers) {
-        if (c) c.scrollTop = c.scrollHeight;
+
+      const seen = new Set();
+      for (const c of candidates) {
+        if (!c || seen.has(c)) continue;
+        seen.add(c);
+        const targetTop = Math.max(0, c.scrollHeight - c.clientHeight);
+        if (Math.abs(c.scrollTop - targetTop) > 4) {
+          c.scrollTop = c.scrollHeight;
+          scrolled = true;
+        }
       }
+      return scrolled;
     });
+    if (didScroll) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
   } catch { }
 }
 
@@ -1108,12 +1124,15 @@ async function dispatchTicket(ticket) {
     await db.from('tickets').update(updatePayload).eq('id', ticket.id);
     await broadcastTicketEvent('update', ticket.id);
 
-    await db.from('ticket_messages').insert({
+    const { error: insertMsgErr } = await db.from('ticket_messages').insert({
       ticket_id: ticket.id,
       direction: 'out',
       sender: 'admin',
       body: messageText,
     });
+    if (insertMsgErr) {
+      console.warn('   ⚠️ Gagal mencatat pesan pembuka ke database Neon:', insertMsgErr.message);
+    }
 
     console.log(`✅ [SUKSES] Tiket "${ticket.name}" kini berstatus SEDANG BERJALAN di Instagram!\n`);
   } catch (err) {
@@ -1177,6 +1196,7 @@ async function sendPendingOutboundMessages(page, activeTicket) {
           .from('ticket_messages')
           .update({ ig_mid: `sent_${msg.id}` })
           .eq('id', msg.id);
+        await broadcastTicketEvent('update', activeTicket.id);
 
         console.log(`   ✓ Pesan manual admin sukses terkirim ke Instagram DM.`);
       } finally {
@@ -1369,7 +1389,7 @@ async function scrapeRawThreadMessages(page) {
         .replace(/[\s\u202F\u00A0]+/g, ' ')
         .trim();
       if (!s) return true;
-      if (/^\d+$/.test(s)) return true;
+      if (/^\d{1,4}$/.test(s)) return true;
       if (/^\d+[smhdwy]$/i.test(s)) return true;
       if (/^\+?\d[\d\s\-()]{6,22}$/.test(s)) return true;
       if (/^\d{1,2}[:.]\d{2}(\s*(?:am|pm|wib|wita|wit))?$/i.test(s)) return true;
@@ -1418,7 +1438,21 @@ async function scrapeRawThreadMessages(page) {
       let isNeutralBubble = false;
       let c = el;
       for (let i = 0; i < 6 && c && c !== document.body; i++) {
-        const bg = window.getComputedStyle(c).backgroundColor;
+        if (c.getAttribute?.('role') === 'grid' || c.getAttribute?.('role') === 'main') {
+          break;
+        }
+        const computed = window.getComputedStyle(c);
+        const bg = computed.backgroundColor;
+        const bgImg = computed.backgroundImage;
+
+        if (bgImg && bgImg !== 'none' && /gradient/i.test(bgImg)) {
+          // Bubble Instagram keluar sering memakai linear-gradient biru/ungu
+          if (/(rgb|hsl|#)/i.test(bgImg)) {
+            isBlue = true;
+            break;
+          }
+        }
+
         if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
           const rgb = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
           if (rgb) {
@@ -1438,13 +1472,20 @@ async function scrapeRawThreadMessages(page) {
       }
       if (isBlue) return 'out';
 
+      // Cek avatar hanya di dalam batas row pesan (TIDAK boleh tembus ke kontainer thread!)
       let hasAvatarNearLeft = false;
       let rowAncestor = el;
       for (let i = 0; i < 8 && rowAncestor && rowAncestor !== document.body; i++) {
-        if (rowAncestor.querySelector && rowAncestor.querySelector('img[alt*="iconnet" i], img[alt*="profile" i], img[src*="cdninstagram"]')) {
+        const roleAttr = rowAncestor.getAttribute?.('role');
+        if (roleAttr === 'grid' || roleAttr === 'main') break;
+        if (
+          rowAncestor.querySelector &&
+          rowAncestor.querySelector('img[alt*="iconnet" i], img[alt*="profile" i], img[src*="cdninstagram"]')
+        ) {
           hasAvatarNearLeft = true;
           break;
         }
+        if (roleAttr === 'row') break;
         rowAncestor = rowAncestor.parentElement;
       }
       if (hasAvatarNearLeft) return 'in';
@@ -1454,7 +1495,7 @@ async function scrapeRawThreadMessages(page) {
       const selfStyle = window.getComputedStyle(el);
       const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null;
       const isCenteredText = selfStyle.textAlign === 'center' || parentStyle?.textAlign === 'center';
-      if (!isNeutralBubble && isCenteredText && textLen < 70) {
+      if (!isNeutralBubble && isCenteredText && textLen < 45) {
         return 'ignore';
       }
 
@@ -1465,9 +1506,15 @@ async function scrapeRawThreadMessages(page) {
         const distFromLeft = r.left - chatLeft;
         const distFromRight = chatRight - r.right;
 
-        const chatMid = chatLeft + (chatBounds.width / 2);
+        const chatMid = chatLeft + chatBounds.width / 2;
         const bubbleCenter = (r.left + r.right) / 2;
-        if (!isNeutralBubble && textLen < 70 && Math.abs(bubbleCenter - chatMid) < 35 && distFromLeft > 80 && distFromRight > 80) {
+        const isNarrowCentered =
+          r.width > 0 &&
+          r.width < chatBounds.width * 0.55 &&
+          Math.abs(bubbleCenter - chatMid) < 30 &&
+          distFromLeft > 100 &&
+          distFromRight > 100;
+        if (!isNeutralBubble && isCenteredText && textLen < 45 && isNarrowCentered) {
           return 'ignore';
         }
 
@@ -1490,6 +1537,7 @@ async function scrapeRawThreadMessages(page) {
       let isFlexStart = false;
       let cp = el.parentElement;
       for (let i = 0; i < 6 && cp && cp !== document.body; i++) {
+        if (cp.getAttribute?.('role') === 'grid' || cp.getAttribute?.('role') === 'main') break;
         const style = window.getComputedStyle(cp);
         const jc = style.justifyContent;
         const as = style.alignSelf;
@@ -1499,6 +1547,7 @@ async function scrapeRawThreadMessages(page) {
         if (jc === 'flex-start' || jc === 'start' || as === 'flex-start') {
           isFlexStart = true;
         }
+        if (cp.getAttribute?.('role') === 'row') break;
         cp = cp.parentElement;
       }
       if (isFlexEnd && !isFlexStart) return 'out';
@@ -1527,13 +1576,13 @@ async function scrapeRawThreadMessages(page) {
         (child) => !child.parentElement?.closest('[dir="auto"]') || child.parentElement.closest('[dir="auto"]') === n
       );
       if (nestedDirNodes.length > 0) {
-        const fullLen = (n.innerText || '').replace(/\s+/g, ' ').trim().length;
-        const nestedLen = nestedDirNodes.reduce(
-          (sum, child) => sum + (child.innerText || '').replace(/\s+/g, ' ').trim().length,
-          0
-        );
-        // Hanya ambil node induk bila punya teks signifikan di luar child [dir="auto"] (misal link/nomor HP inline)
-        if (fullLen - nestedLen < 12) {
+        const fullText = (n.innerText || '').replace(/\s+/g, ' ').trim();
+        const nestedJoined = nestedDirNodes
+          .map((child) => (child.innerText || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+          .join(' ');
+        // Hanya lewati pembungkus luar bila 100% isinya hanya pengulangan child [dir="auto"] (selisih <= 1 char)
+        if (Math.abs(fullText.length - nestedJoined.length) <= 1) {
           continue;
         }
       }
@@ -1726,32 +1775,40 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     if (item.direction === 'out') {
       if (options.syncManualOut !== false && !outBodies.has(normM)) {
         console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
-        await db.from('ticket_messages').insert({
+        const { error: manualOutErr } = await db.from('ticket_messages').insert({
           ticket_id: activeTicket.id,
           direction: 'out',
           sender: 'admin',
           body: m,
           ig_mid: `from_ig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         });
-        outBodies.add(normM);
+        if (manualOutErr) {
+          console.warn('   ⚠️ Gagal mencatat pesan manual IG ke database Neon:', manualOutErr.message);
+        } else {
+          outBodies.add(normM);
+          await broadcastTicketEvent('update', activeTicket.id);
+        }
       }
       continue;
     }
 
     if (outBodies.has(normM)) continue;
     const isCsConfirmationBubble =
-      lowerPre.includes('berikut data yang dikirimkan') ||
+      lowerPre.includes('berikut data') ||
+      lowerPre.includes('kami pastikan') ||
+      lowerPre.includes('konfirmasi') ||
       lowerPre.includes('apakah saat ini') ||
+      lowerPre.includes('apakah benar') ||
       lowerPre.includes('menyetujui perubahan');
+    const looksLikePureOpeningTemplate =
+      m.startsWith('ID Pelanggan:') &&
+      (m.includes('Nama Pelanggan:') || m.includes('Keluhan:'));
     if (
       !isCsConfirmationBubble &&
-      ((m.includes('ID Pelanggan') && (m.includes('Keluhan:') || m.includes('Nama Pelanggan:'))) ||
-        m.includes('Selamat Pagi/Siang Kak, izin melaporkan'))
+      (looksLikePureOpeningTemplate || m.includes('Selamat Pagi/Siang Kak, izin melaporkan'))
     ) {
       continue;
     }
-    if (!isCsConfirmationBubble && activeTicket.pln_id && m.includes(activeTicket.pln_id) && m.includes('ID PLN')) continue;
-    if (!isCsConfirmationBubble && activeTicket.name && m.includes(activeTicket.name) && (m.includes('Keluhan:') || m.includes('Alamat:'))) continue;
 
     const cleanMDigits = m.replace(/\D/g, '');
     const ticketPhoneDigits = (activeTicket.phone || '').replace(/\D/g, '').slice(-8);
@@ -1810,29 +1867,55 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 }
 
 async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
-  if (!ticketId || !csBubbles || csBubbles.length === 0) return;
-  const { data: existingInMsgs } = await db
+  if (!ticketId || !csBubbles || csBubbles.length === 0) return 0;
+
+  const { data: existingInMsgs, error: fetchErr } = await db
     .from('ticket_messages')
     .select('body')
     .eq('ticket_id', ticketId)
     .eq('direction', 'in');
 
-  const existingNormSet = new Set(
-    (existingInMsgs || []).map((r) => (r.body || '').replace(/\s+/g, ' ').trim())
-  );
+  if (fetchErr) {
+    console.warn('⚠️ Gagal membaca riwayat chat masuk dari Neon DB:', fetchErr.message);
+    return 0;
+  }
 
+  const remainingExistingCounts = new Map();
+  for (const row of existingInMsgs || []) {
+    const norm = (row.body || '').replace(/\s+/g, ' ').trim();
+    if (!norm) continue;
+    remainingExistingCounts.set(norm, (remainingExistingCounts.get(norm) || 0) + 1);
+  }
+
+  let insertedCount = 0;
   for (const bubble of csBubbles) {
     const norm = (bubble || '').replace(/\s+/g, ' ').trim();
-    if (!norm || existingNormSet.has(norm)) continue;
+    if (!norm) continue;
 
-    await db.from('ticket_messages').insert({
+    const existingLeft = remainingExistingCounts.get(norm) || 0;
+    if (existingLeft > 0) {
+      remainingExistingCounts.set(norm, existingLeft - 1);
+      continue;
+    }
+
+    const { error: insertErr } = await db.from('ticket_messages').insert({
       ticket_id: ticketId,
       direction: 'in',
       sender: 'iconnet',
       body: bubble,
     });
-    existingNormSet.add(norm);
+
+    if (insertErr) {
+      console.error(`⚠️ Gagal menyimpan chat CS ke Neon DB: ${insertErr.message}`);
+    } else {
+      insertedCount += 1;
+    }
   }
+
+  if (insertedCount > 0) {
+    await broadcastTicketEvent('update', ticketId);
+  }
+  return insertedCount;
 }
 
 // Pantau sampai CS ICONNET mengirim salam penutup resmi (WAJIB menunggu tanpa batas 90 detik).
@@ -1921,7 +2004,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
       // 0. Sinkronkan SELURUH pesan CS dari tiket ini ke database (agar tidak ada chat CS yang terlewat di Web!)
       const { csBubbles: allTicketCsBubbles } = await extractTicketCsBubbles(rawMsgs, ticketObj, {
         syncManualOut: true,
-        requireOpeningIndex: true,
+        requireOpeningIndex: !ticketObj?.started_at,
       });
       if (allTicketCsBubbles.length > 0) {
         await syncIncomingCsBubblesToDb(activeTicketId, allTicketCsBubbles);
@@ -2537,18 +2620,22 @@ async function syncActiveChat(activeTicket) {
 
           activeTicket.status = 'needs_admin';
           lastAnsweredMessage = lastCsMessage;
+          await broadcastTicketEvent('update', activeTicket.id);
         } else {
           // Mode AI Auto: Ketikkan balasan langsung ke Instagram DM
           console.log(`   Mengetikkan balasan ke DM Instagram...`);
           await sendMessageToDirectThread(page, aiReply.text);
 
           // Rekam ke ticket_messages dan update ai_turns
-          await db.from('ticket_messages').insert({
+          const { error: aiInsertErr } = await db.from('ticket_messages').insert({
             ticket_id: activeTicket.id,
             direction: 'out',
             sender: 'ai',
             body: aiReply.text,
           });
+          if (aiInsertErr) {
+            console.warn('   ⚠️ Gagal mencatat balasan AI ke Neon DB:', aiInsertErr.message);
+          }
 
           await db
             .from('tickets')
@@ -2557,6 +2644,7 @@ async function syncActiveChat(activeTicket) {
               updated_at: new Date().toISOString(),
             })
             .eq('id', activeTicket.id);
+          await broadcastTicketEvent('update', activeTicket.id);
 
           lastAnsweredMessage = lastCsMessage;
           console.log(`✅ [AI TERKIRIM] Berhasil membalas ke CS ICONNET: "${aiReply.text}"\n`);
