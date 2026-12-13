@@ -465,6 +465,21 @@ function extractTicketOutcome(text) {
     return { type: 'mass_outage', value: 'Gangguan Massal di Area' };
   }
 
+  // 4b. Cek perubahan data / ubah password / email / nomor / fix billing sudah selesai diproses CS
+  const isAskingDataQuestion =
+    lower.includes('apakah sudah sesuai') ||
+    lower.includes('sudah sesuai?') ||
+    lower.includes('menyetujui perubahan') ||
+    lower.includes('konfirmasi kembali');
+  if (
+    !isAskingDataQuestion &&
+    ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:ubah|perbarui|ganti|update|sesuaikan|proses)/.test(lower) &&
+      /(?:password|kata\s*sandi|wifi|ssid|email|e-mail|nomor|no\.?\s*(?:hp|telp|wa|telepon)|data|billing|tagihan)/.test(lower)) ||
+      /(?:password\s*(?:wifi)?|nama\s*wifi|ssid|email|nomor|data)\s+(?:sudah|telah)\s+(?:berhasil\s+)?(?:diubah|diperbarui|diganti|terubah|diproses)/.test(lower))
+  ) {
+    return { type: 'data_updated', value: 'Perubahan Data / Billing Selesai Diproses' };
+  }
+
   // 5. Cek chat diakhiri oleh CS (hanya jika tidak ditemukan tiket atau output resolusi lain)
   if (
     lower.includes('chat akan kami akhiri') ||
@@ -501,14 +516,27 @@ function getWitaTimeContext() {
 }
 
 function detectTicketCategory(complaint) {
-  const upper = String(complaint || '').trim().toUpperCase();
-  if (upper.includes('[KATEGORI: UBAH DATA]')) return 'ubah_data';
-  if (upper.includes('[KATEGORI: FIX BILLING]')) return 'fix_billing';
+  const raw = String(complaint || '').trim();
+  const upper = raw.toUpperCase();
+  const lower = raw.toLowerCase();
+  if (
+    upper.includes('[KATEGORI: UBAH DATA]') ||
+    /(?:ubah|ganti)\s*(?:password|pw|kata\s*sandi|nama\s*wifi|ssid|email|e-mail|no\.?\s*(?:hp|telp|wa|telepon)|nomor)/.test(lower) ||
+    /(?:nama\s*wifi\s*baru|password\s*baru|ssid\s*baru|email\s*baru|nomor\s*baru)/.test(lower)
+  ) {
+    return 'ubah_data';
+  }
+  if (
+    upper.includes('[KATEGORI: FIX BILLING]') ||
+    /(?:fix\s*billing|tanggal\s*bayar\s*terakhir)/.test(lower)
+  ) {
+    return 'fix_billing';
+  }
   return 'gangguan';
 }
 
 // Otak AI: Menjawab Pertanyaan CS ICONNET Sesuai Data Tiket & Deteksi Penutupan Percakapan
-async function generateAIReply(ticket, incomingMessage) {
+async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
   const statusIndikatorText = isLoss ? 'lampu indikator merah (LOS)' : 'tidak ada indikator merah';
@@ -521,6 +549,32 @@ async function generateAIReply(ticket, incomingMessage) {
     csName = csMatch[1].trim();
   }
   const csSalutation = csName ? `Kak ${csName}` : 'Kak';
+
+  // Fast-path: Jika CS melakukan konfirmasi ulang data ubah data/billing dan bertanya "Apakah sudah sesuai?"
+  const latestOnly = (latestIncomingBubble || incomingMessage || '').trim();
+  const latestLower = latestOnly.toLowerCase();
+  const isDataConfirmationPrompt =
+    !extractTicketOutcome(latestOnly) &&
+    (latestLower.includes('apakah sudah sesuai') ||
+      latestLower.includes('apakah data sudah sesuai') ||
+      latestLower.includes('apakah data tersebut sudah sesuai') ||
+      latestLower.includes('sudah sesuai?') ||
+      latestLower.includes('apakah data sudah benar') ||
+      latestLower.includes('menyetujui perubahan') ||
+      latestLower.includes('setuju dengan perubahan'));
+
+  if (isDataConfirmationPrompt) {
+    const confirmText =
+      ticketCategory === 'fix_billing'
+        ? `Baik ${csSalutation}, sudah sesuai. Silakan dibantu tindak lanjuti ya Kak. Terima kasih.`
+        : `Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih.`;
+    return {
+      action: 'reply',
+      text: confirmText,
+      is_closing: false,
+      ticket_number: null,
+    };
+  }
 
   // Cek apakah tiket memiliki foto lampiran di database Neon
   let hasImages = false;
@@ -549,7 +603,8 @@ async function generateAIReply(ticket, incomingMessage) {
 
   const categoryGuidance =
     ticketCategory === 'ubah_data'
-      ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).`
+      ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
+   - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
       ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian kendala billing & tanggal bayar terakhir pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
@@ -1797,9 +1852,12 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
       lowerPre.includes('berikut data') ||
       lowerPre.includes('kami pastikan') ||
       lowerPre.includes('konfirmasi') ||
+      lowerPre.includes('apakah sudah sesuai') ||
+      lowerPre.includes('sudah sesuai?') ||
       lowerPre.includes('apakah saat ini') ||
       lowerPre.includes('apakah benar') ||
-      lowerPre.includes('menyetujui perubahan');
+      lowerPre.includes('menyetujui perubahan') ||
+      lowerPre.includes('dibantu informasikan');
     const looksLikePureOpeningTemplate =
       m.startsWith('ID Pelanggan:') &&
       (m.includes('Nama Pelanggan:') || m.includes('Keluhan:'));
@@ -2374,9 +2432,12 @@ async function syncActiveChat(activeTicket) {
       return;
     }
 
-    // 2.2 JIKA LAYANAN TERISOLIR (BELUM BAYAR) ATAU GANGGUAN MASSAL TERDETEKSI
+    // 2.2 JIKA LAYANAN TERISOLIR (BELUM BAYAR), GANGGUAN MASSAL, ATAU PERUBAHAN DATA / BILLING SELESAI TERDETEKSI
     const isSpecialResolution =
-      directOutcome && (directOutcome.type === 'billing' || directOutcome.type === 'mass_outage');
+      directOutcome &&
+      (directOutcome.type === 'billing' ||
+        directOutcome.type === 'mass_outage' ||
+        directOutcome.type === 'data_updated');
 
     if (isSpecialResolution) {
       console.log(`\n📌 [RESOLUSI NON-TIKET] Terdeteksi status khusus: "${directOutcome.value}"`);
@@ -2415,6 +2476,8 @@ async function syncActiveChat(activeTicket) {
           replyMsg = `Baik Kak, sudah cukup dan terima kasih atas informasinya. Akan kami informasikan ke pelanggan terkait pembayaran. Terima kasih banyak Kak. ${timeCtx.greeting}!`;
         } else if (directOutcome.type === 'mass_outage') {
           replyMsg = `Baik Kak, sudah cukup dan terima kasih atas informasinya terkait pemeliharaan/gangguan massal. Kami tunggu proses normalisasinya Kak. ${timeCtx.greeting}!`;
+        } else if (directOutcome.type === 'data_updated') {
+          replyMsg = `Baik Kak, sudah cukup dan terima kasih banyak atas bantuannya. Akan kami informasikan ke pelanggan. ${timeCtx.greeting}!`;
         }
 
         console.log(`💬 [KIRIM BALASAN RESOLUSI] Mengirim balasan ke CS: "${replyMsg}"`);
@@ -2543,7 +2606,7 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n💬 [PESAN CS MASUK] "${lastCsMessage.slice(0, 90)}..."`);
       console.log(`🤖 [AI MEMPROSES JAWABAN] Memanggil Nemotron AI...`);
 
-      const aiReply = await generateAIReply(activeTicket, lastCsMessage);
+      const aiReply = await generateAIReply(activeTicket, lastCsMessage, latestCsBubble);
 
       if (aiReply && aiReply.text) {
         console.log(`   Draf Balasan AI: "${aiReply.text}"`);
