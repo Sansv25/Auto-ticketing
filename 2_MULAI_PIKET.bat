@@ -68,6 +68,7 @@ echo Memeriksa pembaruan bot otomatis...
 node updater.mjs
 echo.
 echo Menjalankan bot runner...
+set "BOT_LAUNCHER=bat"
 node runner.mjs --profile="%BOT_PROFILE%"
 
 if %errorlevel% equ 42 (

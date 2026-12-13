@@ -21,6 +21,22 @@ const FILES_TO_UPDATE = [
   '1_LOGIN_INSTAGRAM.bat',
 ];
 
+export function readCurrentVersionSha() {
+  const versionFile = path.resolve(__dirname, '.version');
+  try {
+    if (fs.existsSync(versionFile)) {
+      const v = fs.readFileSync(versionFile, 'utf-8').trim();
+      if (v) return v;
+    }
+  } catch { }
+  try {
+    if (fs.existsSync(path.resolve(__dirname, '.git'))) {
+      return execSync('git rev-parse HEAD', { cwd: __dirname, encoding: 'utf-8' }).trim();
+    }
+  } catch { }
+  return '';
+}
+
 function writeFileAtomic(targetPath, content) {
   const tmpPath = `${targetPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, content, 'utf-8');
@@ -80,8 +96,17 @@ export async function checkForUpdates(silent = false) {
 
         if (behindCount > 0 && !dirtyOutput) {
           console.log(`[UPDATE] 🚀 Versi baru terdeteksi (${remoteSha.slice(0, 7)})! Mengunduh update via git pull...`);
+          const pkgPath = path.resolve(__dirname, 'package.json');
+          const oldPkg = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf-8') : '';
           execSync(`git pull origin ${BRANCH} --quiet`, { stdio: 'inherit' });
+          const newPkg = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf-8') : '';
           writeFileAtomic(versionFile, remoteSha);
+          if (newPkg !== oldPkg) {
+            try {
+              console.log('[UPDATE] Memeriksa dependensi baru (npm install)...');
+              execSync('npm install --omit=dev', { stdio: 'inherit' });
+            } catch { }
+          }
           console.log('[UPDATE] ✓ Berhasil diperbarui ke versi terbaru!');
           return { updated: true, newSha: remoteSha };
         } else {
@@ -93,7 +118,7 @@ export async function checkForUpdates(silent = false) {
                 : `[UPDATE] ✓ Bot sudah versi terbaru (${labelSha}).`
             );
           }
-          if (localSha && !currentSha) writeFileAtomic(versionFile, localSha);
+          if (localSha && currentSha !== localSha) writeFileAtomic(versionFile, localSha);
           return { updated: false };
         }
       } catch {
@@ -130,25 +155,35 @@ export async function checkForUpdates(silent = false) {
         console.log('[UPDATE] Mengunduh file terbaru...');
 
         let pkgChanged = false;
+        let coreDownloadFailed = false;
+        const pkgPath = path.resolve(__dirname, 'package.json');
+        const oldPkgContent = fs.existsSync(pkgPath) ? fs.readFileSync(pkgPath, 'utf-8') : '';
 
         for (const relPath of FILES_TO_UPDATE) {
           try {
-            const rawUrl = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}/${relPath}`;
+            // Pakai commit SHA spesifik agar tidak pernah kena cache CDN raw.githubusercontent.com
+            const rawUrl = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${latestSha}/${relPath}`;
             const fileRes = await fetch(rawUrl);
             if (fileRes.ok) {
               const content = await fileRes.text();
               const localPath = path.resolve(__dirname, relPath);
               writeFileAtomic(localPath, content);
-              if (relPath === 'package.json') pkgChanged = true;
+              if (relPath === 'package.json' && content !== oldPkgContent) {
+                pkgChanged = true;
+              }
+            } else if (relPath.endsWith('.mjs')) {
+              coreDownloadFailed = true;
+              console.warn(`[UPDATE] ⚠️ Gagal mengunduh ${relPath} (HTTP ${fileRes.status}).`);
             }
           } catch (fileErr) {
+            if (relPath.endsWith('.mjs')) coreDownloadFailed = true;
             console.warn(`[UPDATE] ⚠️ Gagal mengunduh ${relPath}:`, fileErr.message);
           }
         }
 
         // Stage pembaruan 2_MULAI_PIKET.bat secara aman agar file .bat yang sedang berjalan tidak korup
         try {
-          const batUrl = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}/2_MULAI_PIKET.bat`;
+          const batUrl = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${latestSha}/2_MULAI_PIKET.bat`;
           const batRes = await fetch(batUrl);
           if (batRes.ok) {
             const nextBat = await batRes.text();
@@ -159,6 +194,11 @@ export async function checkForUpdates(silent = false) {
             }
           }
         } catch { }
+
+        if (coreDownloadFailed) {
+          console.warn('[UPDATE] ⚠️ Sebagian file inti gagal diunduh, mencoba ulang pada siklus berikutnya...');
+          return { updated: false };
+        }
 
         writeFileAtomic(versionFile, latestSha);
         console.log(`[UPDATE] ✓ Bot berhasil diperbarui ke versi ${latestSha.slice(0, 7)}!\n`);

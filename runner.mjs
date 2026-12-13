@@ -11,8 +11,9 @@ import path from 'path';
 import fs from 'fs';
 import readline from 'readline';
 import os from 'os';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
-import { checkForUpdates } from './updater.mjs';
+import { checkForUpdates, readCurrentVersionSha } from './updater.mjs';
 import {
   DEFAULT_SITE_URL,
   DEFAULT_NEON_DATA_API_URL,
@@ -33,6 +34,8 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 let lastUpdateCheckTime = Date.now();
+const BOOT_VERSION_SHA = readCurrentVersionSha();
+const UPDATE_CHECK_INTERVAL_MS = 120000; // Cek pembaruan tiap 2 menit saat idle
 const SELECTED_PROFILE = resolveSelectedProfileName();
 
 // Auto-Deteksi Lokasi Google Chrome di Komputer Pengguna
@@ -3296,18 +3299,63 @@ async function startBotLoop() {
       // Cek dan picu pengiriman rekapan absensi harian otomatis jika waktu target tiba (~1 menit sekali)
       await checkAndTriggerDailyAttendanceRecap();
 
-      // Cek pembaruan bot otomatis dari GitHub (~15 menit sekali, hanya saat antrean idle)
-      if (!currentActiveTicketId && Date.now() - lastUpdateCheckTime > 900000) {
-        lastUpdateCheckTime = Date.now();
-        try {
-          const updateRes = await checkForUpdates(true);
-          if (updateRes?.updated) {
-            logEvent('\n🚀 [UPDATE] Bot telah diperbarui ke versi terbaru dari GitHub! Memuat ulang bot...');
-            await new Promise((r) => setTimeout(r, 2000));
-            releaseProfileLock(getProfileDir());
+      // Cek pembaruan bot otomatis dari GitHub (~2 menit sekali saat idle, atau langsung jika jendela lain sudah update disk)
+      if (!currentActiveTicketId) {
+        const diskVersionSha = readCurrentVersionSha();
+        const updatedBySibling = Boolean(
+          BOOT_VERSION_SHA && diskVersionSha && diskVersionSha !== BOOT_VERSION_SHA
+        );
+
+        let shouldSelfRestart = updatedBySibling;
+        if (!shouldSelfRestart && Date.now() - lastUpdateCheckTime > UPDATE_CHECK_INTERVAL_MS) {
+          lastUpdateCheckTime = Date.now();
+          try {
+            const updateRes = await checkForUpdates(true);
+            if (updateRes?.updated) {
+              shouldSelfRestart = true;
+            }
+          } catch { }
+        }
+
+        if (shouldSelfRestart) {
+          logEvent(
+            updatedBySibling
+              ? '\n🚀 [AUTO-UPDATE] File bot telah diperbarui oleh proses lain. Merestart otomatis ke versi terbaru...'
+              : '\n🚀 [AUTO-UPDATE] Versi baru bot berhasil diunduh dari GitHub! Merestart otomatis...'
+          );
+          try {
+            await setWorkerOffline();
+          } catch { }
+          if (persistentBrowser) {
+            try {
+              await Promise.race([
+                persistentBrowser.close(),
+                new Promise((r) => setTimeout(r, 4000)),
+              ]);
+            } catch { }
+            persistentBrowser = null;
+            persistentPage = null;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+          releaseProfileLock(getProfileDir());
+
+          if (process.env.BOT_LAUNCHER === 'bat') {
             process.exit(42);
           }
-        } catch { }
+
+          // Fallback jika dijalankan langsung via `node runner.mjs` tanpa launcher .bat
+          const child = spawn(
+            process.execPath,
+            [__filename, `--profile=${SELECTED_PROFILE}`],
+            {
+              cwd: __dirname,
+              stdio: 'inherit',
+              detached: true,
+            }
+          );
+          child.unref();
+          process.exit(0);
+        }
       }
 
       // Pastikan identitas IG (ds_user_id) sudah terdeteksi
