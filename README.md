@@ -10,7 +10,7 @@ Aplikasi bot lokal untuk petugas piket magang ICONNET Bali & Nusa Tenggara. Bot 
 
 ## 💻 Syarat di Komputer/Laptop Petugas
 1. **Google Chrome** sudah terpasang.
-2. **Node.js** (LTS) sudah terpasang. Unduh di [nodejs.org](https://nodejs.org/).
+2. **Node.js** (LTS) — jika belum terpasang, `2_MULAI_PIKET.bat` akan otomatis menawarkan instalasi langsung di terminal (cukup tekan **`Y`** tanpa perlu buka browser/download manual).
 
 ---
 

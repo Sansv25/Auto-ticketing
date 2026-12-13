@@ -8,7 +8,7 @@ mengirimkan pelaporan keluhan ke DM Instagram @iconnet.here.
 
 SYARAT DI LAPTOP PETUGAS:
 1. Google Chrome sudah terpasang.
-2. Node.js sudah terpasang (Download gratis di https://nodejs.org/).
+2. Node.js (jika belum ada, jalankan 2_MULAI_PIKET.bat lalu tekan Y saat ditanya untuk instal otomatis langsung di terminal).
 
 LANGKAH PENGGUNAAN:
 1. Jalankan "1_LOGIN_INSTAGRAM.bat" (Hanya sekali saja saat pertama kali):

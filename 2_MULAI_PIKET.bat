@@ -8,10 +8,12 @@ echo           BOT OTOMASI TIKET PIKET ICONNET
 echo ========================================================
 echo.
 echo Memeriksa instalasi Node.js...
-where node >nul 2>nul
+call :FIND_NODE
 if errorlevel 1 goto NO_NODE
 
-echo Node.js terdeteksi!
+:NODE_READY
+for /f "delims=" %%v in ('node -v 2^>nul') do set "NODE_VER=%%v"
+echo Node.js terdeteksi ^(%NODE_VER%^)!
 cd /d "%~dp0"
 
 if not exist "node_modules\@supabase\supabase-js" goto INSTALL_DEPS
@@ -90,10 +92,81 @@ echo.
 pause
 exit /b 1
 
+:FIND_NODE
+where node >nul 2>nul
+if not errorlevel 1 exit /b 0
+if exist "%ProgramFiles%\nodejs\node.exe" (
+    set "PATH=%ProgramFiles%\nodejs;%PATH%"
+    exit /b 0
+)
+if exist "%ProgramFiles(x86)%\nodejs\node.exe" (
+    set "PATH=%ProgramFiles(x86)%\nodejs;%PATH%"
+    exit /b 0
+)
+if exist "%LOCALAPPDATA%\Programs\nodejs\node.exe" (
+    set "PATH=%LOCALAPPDATA%\Programs\nodejs;%PATH%"
+    exit /b 0
+)
+exit /b 1
+
 :NO_NODE
+color 0E
+echo.
+echo [PERINGATAN] Node.js belum terpasang di komputer ini!
+echo Bot Piket membutuhkan Node.js ^(LTS^) untuk berjalan.
+echo.
+echo Apakah Anda ingin mengunduh ^& menginstal Node.js LTS secara otomatis sekarang?
+choice /c YN /n /m "Tekan [Y] untuk Ya (Install Otomatis) atau [N] untuk Batal: "
+if errorlevel 2 goto NODE_INSTALL_CANCELLED
+
+echo.
+echo ========================================================
+echo   MENGINSTAL NODE.JS LTS SECARA OTOMATIS...
+echo ========================================================
+echo Mohon tunggu dan klik "Yes" jika muncul jendela izin Administrator ^(UAC^).
+echo.
+
+set "NODE_INSTALLED=0"
+where winget >nul 2>nul
+if not errorlevel 1 (
+    echo [1/2] Mencoba instalasi cepat lewat Windows Package Manager ^(winget^)...
+    winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
+    call :FIND_NODE
+    if not errorlevel 1 set "NODE_INSTALLED=1"
+)
+
+if "%NODE_INSTALLED%"=="0" (
+    echo [2/2] Mengunduh installer resmi Node.js LTS lewat PowerShell...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {'arm64'} else {'x64'}; $idx = Invoke-RestMethod 'https://nodejs.org/dist/index.json'; $lts = $idx | Where-Object { $_.lts -ne $false } | Select-Object -First 1; if (-not $lts) { throw 'Gagal mengambil info versi Node.js LTS' }; $ver = $lts.version; $url = 'https://nodejs.org/dist/' + $ver + '/node-' + $ver + '-' + $arch + '.msi'; $msi = Join-Path $env:TEMP ('node-' + $ver + '.msi'); Write-Host ('Mengunduh Node.js ' + $ver + ' (' + $arch + ')...'); Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing; Write-Host 'Menjalankan installer Node.js...'; $q = [char]34; $p = Start-Process msiexec.exe -ArgumentList ('/i ' + $q + $msi + $q + ' /passive /norestart') -Wait -PassThru; Remove-Item $msi -Force -ErrorAction SilentlyContinue; if ($p.ExitCode -ne 0) { exit $p.ExitCode }"
+    if errorlevel 1 (
+        color 0C
+        echo.
+        echo [ERROR] Instalasi otomatis Node.js gagal atau dibatalkan.
+        echo Pastikan internet aktif dan izinkan prompt Administrator ^(UAC^), lalu jalankan ulang file ini.
+        pause
+        exit /b 1
+    )
+)
+
+call :FIND_NODE
+if errorlevel 1 (
+    color 0E
+    echo.
+    echo [INFO] Node.js selesai dipasang, silakan tutup dan buka kembali 2_MULAI_PIKET.bat agar PATH terbarui.
+    pause
+    exit /b 0
+)
+
+color 0B
+echo.
+echo [SUKSES] Node.js berhasil dipasang otomatis! Melanjutkan ke bot...
+echo.
+goto NODE_READY
+
+:NODE_INSTALL_CANCELLED
 color 0C
-echo [ERROR] Node.js belum terpasang di komputer ini!
-echo Silakan unduh dan instal Node.js dari: https://nodejs.org/ - pilih versi LTS
-echo Setelah instal, tutup dan buka kembali file ini.
+echo.
+echo [BATAL] Instalasi Node.js dibatalkan. Bot tidak dapat berjalan tanpa Node.js.
+echo Jalankan ulang 2_MULAI_PIKET.bat dan tekan Y kapan saja untuk menginstal otomatis.
 pause
 exit /b 1
