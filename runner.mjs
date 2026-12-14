@@ -426,8 +426,8 @@ function isCsAskingFollowUp(text) {
   const lower = String(text).toLowerCase().trim();
   if (!lower) return false;
   const cleanedForFollowUp = lower
-    .replace(/apakah\s+ada\s+(?:hal|informasi)?\s*lain[\s\S]{0,60}?dapat\s+(?:kami\s+)?bantu\??/gi, ' ')
-    .replace(/ada\s+(?:hal\s+)?lagi\s+yang\s+(?:dapat|bisa)\s+kami\s+bantu\??/gi, ' ')
+    .replace(/apakah\s+ada\s+(?:hal|informasi)?\s*lain[\s\S]{0,80}?dapat\s+(?:kami\s+)?bantu(?:\s+(?:lagi|kembali|kak|kakak|ya))*\s*\??/gi, ' ')
+    .replace(/ada\s+(?:hal\s+)?lagi\s+yang\s+(?:dapat|bisa)\s+kami\s+bantu(?:\s+(?:kak|kakak|ya))*\s*\??/gi, ' ')
     .trim();
   if (cleanedForFollowUp.includes('?')) return true;
   if (
