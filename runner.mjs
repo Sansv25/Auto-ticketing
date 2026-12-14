@@ -384,7 +384,28 @@ function buildFirstMessage(ticket) {
 }
 
 // Ekstraksi Nomor Tiket & Hasil Resolusi Otomatis
-function extractTicketOutcome(text) {
+function isOfficialTicketCode(val) {
+  if (!val || typeof val !== 'string') return false;
+  const trimmed = val.trim().toUpperCase();
+  return /^[A-Z0-9]{6,12}$/.test(trimmed) && (/\d/.test(trimmed) || /^(?:R[A-Z]{7}|IN[A-Z]{6})$/.test(trimmed));
+}
+
+function isCsAskingFollowUp(text) {
+  if (!text) return false;
+  const lower = String(text).toLowerCase().trim();
+  if (!lower) return false;
+  if (lower.includes('?')) return true;
+  if (
+    /\b(?:mohon|dibantu|harap|silakan|tolong)\s+(?:untuk\s+|bantu\s+|dibantu\s+)?(?:informasikan|diinformasikan|kirimkan|dikirimkan|lampirkan|dilampirkan|konfirmasi(?:kan)?|lengkapi|melengkapi)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  return /\bapakah\s+(?:sudah\s+sesuai|data\s+sudah|bisa|dapat|masih)\b/i.test(lower);
+}
+
+function extractTicketOutcome(text, ticketCategory = 'gangguan') {
   if (!text) return null;
   const lower = text.toLowerCase();
 
@@ -436,13 +457,28 @@ function extractTicketOutcome(text) {
     }
   }
 
-  // 2. Cek tagihan belum bayar / isolir (hindari mencocokkan kata biasa/password seperti 'bayardong')
-  if (
-    /\b(?:terisolir|isolir)\b/i.test(text) ||
-    /(?:belum\s*(?:melakukan\s*)?pembayaran|tagihan\s*(?:belum\s*dibayar|tertunggak|menunggak))/i.test(text) ||
-    /(?:ada\s*tagihan|menunggu\s*pembayaran)/i.test(text) ||
-    /(?:melakukan\s*pembayaran|lakukan\s*pembayaran)/i.test(text)
-  ) {
+  // 2. Cek tagihan belum bayar / isolir (hindari mencocokkan 'pada tagihan', info siklus tagihan umum, atau 'sudah melakukan pembayaran')
+  const strippedForBilling = text
+    .replace(/(?:tidak|bukan|sudah\s+tidak|telah\s+tidak)\s+(?:terisolir|diisolir|isolir)/gi, ' ')
+    .replace(/(?:sudah|telah)\s+(?:melakukan|lakukan)\s+pembayaran/gi, ' ')
+    .replace(/kendala\s+(?:pada\s+)?tagihan/gi, ' ')
+    .replace(/jika\s+pembayaran\s+belum\s+dilakukan/gi, ' ')
+    .replace(/siklus\s+tagihan[\s\S]{0,260}?(?:tanggal\s+6|akhir\s+bulan|setiap\s+bulan)/gi, ' ');
+
+  const hasExplicitIsolationOrArrears =
+    /\b(?:terisolir|diisolir|isolir)\b/i.test(strippedForBilling) ||
+    /\b(?:belum\s+(?:melakukan\s+|ada\s+)?pembayaran|tagihan\s+(?:belum\s+(?:dibayar|terbayar|lunas)|tertunggak|menunggak)|masih\s+(?:ada\s+|memiliki\s+)?tunggakan|terdapat\s+tunggakan)\b/i.test(
+      strippedForBilling
+    ) ||
+    /\b(?:ada|terdapat)\s+tagihan\s+(?:yang\s+)?(?:belum|tertunggak|menunggak)\b/i.test(strippedForBilling);
+
+  const hasPaymentInstruction =
+    ticketCategory !== 'fix_billing' &&
+    /\b(?:menunggu\s+pembayaran|mohon\s+(?:segera\s+)?(?:melakukan|lakukan)\s+pembayaran|silakan\s+(?:melakukan|lakukan)\s+pembayaran|dibantu\s+(?:untuk\s+)?melakukan\s+pembayaran)\b/i.test(
+      strippedForBilling
+    );
+
+  if (hasExplicitIsolationOrArrears || hasPaymentInstruction) {
     return { type: 'billing', value: 'Belum Bayar / Tagihan Tertunggak' };
   }
 
@@ -485,11 +521,20 @@ function extractTicketOutcome(text) {
     lower.includes('sudah sesuai?') ||
     lower.includes('menyetujui perubahan') ||
     lower.includes('konfirmasi kembali');
+  const lowerWithoutBillingCycle = lower
+    .replace(/siklus\s+tagihan[\s\S]{0,260}?(?:tanggal\s+6|akhir\s+bulan|setiap\s+bulan)/gi, ' ')
+    .replace(/perubahan\s+pada\s+siklus\s+tagihan/gi, ' ');
   if (
     !isAskingDataQuestion &&
-    ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:ubah|perbarui|ganti|update|sesuaikan|proses)/.test(lower) &&
-      /(?:password|kata\s*sandi|wifi|ssid|email|e-mail|nomor|no\.?\s*(?:hp|telp|wa|telepon)|data|billing|tagihan)/.test(lower)) ||
-      /(?:password\s*(?:wifi)?|nama\s*wifi|ssid|email|nomor|data)\s+(?:sudah|telah)\s+(?:berhasil\s+)?(?:diubah|diperbarui|diganti|terubah|diproses)/.test(lower))
+    ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:ubah|perbarui|ganti|update|sesuaikan|proses)/.test(
+      lowerWithoutBillingCycle
+    ) &&
+      /(?:password|kata\s*sandi|wifi|ssid|email|e-mail|nomor|no\.?\s*(?:hp|telp|wa|telepon)|data|billing|tagihan)/.test(
+        lowerWithoutBillingCycle
+      )) ||
+      /(?:password\s*(?:wifi)?|nama\s*wifi|ssid|email|nomor|data)\s+(?:sudah|telah)\s+(?:berhasil\s+)?(?:diubah|diperbarui|diganti|terubah|diproses)/.test(
+        lowerWithoutBillingCycle
+      ))
   ) {
     return { type: 'data_updated', value: 'Perubahan Data / Billing Selesai Diproses' };
   }
@@ -619,7 +664,8 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
    - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
-      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian kendala billing & tanggal bayar terakhir pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).`
+      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian kendala billing & tanggal bayar terakhir pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
+   - Jika CS hanya menyapa, berterima kasih atas data, meminta maaf atas kendala pada tagihan, atau menyampaikan info umum siklus tagihan TANPA menyelesaikan pengecekan, balas dengan menegaskan detail pembayaran yang sudah dilaporkan dan kontak (${contactInfo}), lalu WAJIB set is_closing: false dan ticket_number: null.`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
    - Kondisi modem: Jawab "${statusIndikatorText}".
@@ -691,7 +737,10 @@ KELUARAN HANYA JSON VALID:
           { role: 'system', content: prompt },
           {
             role: 'user',
-            content: `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak (${contactInfo}), dan foto modem (${photoInfo}). JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`,
+            content:
+              ticketCategory === 'gangguan'
+                ? `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak (${contactInfo}), dan foto modem (${photoInfo}). JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`
+                : `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}") sesuai kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} dan kontak (${contactInfo}). JANGAN menyebut lampu indikator/foto modem kecuali CS memintanya, JANGAN mengakhiri chat jika CS masih memproses atau bertanya, JANGAN menyapa dengan nama akun pelapor sendiri, dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`,
           },
         ],
         temperature: 0.1,
@@ -764,6 +813,26 @@ KELUARAN HANYA JSON VALID:
       parsed.text = parsed.text.replace(/\bKak\s+Kak\b/gi, 'Kak').replace(/\s{2,}/g, ' ').trim();
     } else {
       parsed.text = defaultSafeReply;
+    }
+
+    // 4. Penjagaan ketat closing & ticket_number agar AI tidak pernah menutup sesi secara prematur
+    const verifiedOutcome = extractTicketOutcome(incomingMessage, ticketCategory);
+    if (parsed.ticket_number && !isOfficialTicketCode(parsed.ticket_number)) {
+      parsed.ticket_number = verifiedOutcome ? verifiedOutcome.value : null;
+    }
+    if (!parsed.ticket_number && verifiedOutcome) {
+      parsed.ticket_number = verifiedOutcome.value;
+    }
+    const latestAskingFollowUp = isCsAskingFollowUp(latestOnly);
+    const hasOfficialCode = isOfficialTicketCode(parsed.ticket_number) || verifiedOutcome?.type === 'ticket';
+    if (
+      (!parsed.ticket_number && !verifiedOutcome) ||
+      (latestAskingFollowUp && !hasOfficialCode)
+    ) {
+      parsed.is_closing = false;
+      if (!hasOfficialCode) {
+        parsed.ticket_number = null;
+      }
     }
 
     return parsed;
@@ -2086,7 +2155,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
       // 0. Sinkronkan SELURUH pesan CS dari tiket ini ke database (agar tidak ada chat CS yang terlewat di Web!)
       const { csBubbles: allTicketCsBubbles } = await extractTicketCsBubbles(rawMsgs, ticketObj, {
         syncManualOut: true,
-        requireOpeningIndex: !ticketObj?.started_at,
+        requireOpeningIndex: true,
       });
       if (allTicketCsBubbles.length > 0) {
         await syncIncomingCsBubblesToDb(activeTicketId, allTicketCsBubbles);
@@ -2326,16 +2395,19 @@ async function syncActiveChat(activeTicket) {
 
     const { csBubbles } = await extractTicketCsBubbles(messages, activeTicket, {
       syncManualOut: true,
-      requireOpeningIndex: false,
+      requireOpeningIndex: true,
     });
 
     if (csBubbles.length === 0) return;
 
+    const latestCsBubble = csBubbles[csBubbles.length - 1] || '';
+    const ticketCategory = detectTicketCategory(activeTicket.complaint);
+
     // Cetak log HANYA jika ada pesan CS yang benar-benar baru masuk (anti-spam)
-    const currentSig = `${activeTicket.id}::${csBubbles.length}::${csBubbles[csBubbles.length - 1]}`;
+    const currentSig = `${activeTicket.id}::${csBubbles.length}::${latestCsBubble}`;
     if (currentSig !== lastReportedChatSig) {
       lastReportedChatSig = currentSig;
-      logEvent(`\n📬 [PESAN CS MASUK] (${csBubbles.length} pesan): "${csBubbles[csBubbles.length - 1].slice(0, 80)}"`);
+      logEvent(`\n📬 [PESAN CS MASUK] (${csBubbles.length} pesan): "${latestCsBubble.slice(0, 80)}"`);
     }
 
     // 1. Simpan bubble pesan CS baru ke tabel ticket_messages agar admin melihat isi chat CS di Web
@@ -2343,9 +2415,14 @@ async function syncActiveChat(activeTicket) {
 
     // 2. DETEKSI OUTPUT TIKET SECARA UNIVERSAL (Nomor Tiket / Restart Sistem / Gangguan Massal / Tagihan)
     const combinedCsText = csBubbles.join('\n');
-    const directOutcome = extractTicketOutcome(combinedCsText);
+    const directOutcome = extractTicketOutcome(combinedCsText, ticketCategory);
 
-    if (directOutcome && directOutcome.value !== activeTicket.ticket_number) {
+    const hasExistingOfficialTicket = isOfficialTicketCode(activeTicket.ticket_number);
+    if (
+      directOutcome &&
+      directOutcome.value !== activeTicket.ticket_number &&
+      (!hasExistingOfficialTicket || directOutcome.type === 'ticket')
+    ) {
       console.log(`\n🎉 [OUTPUT TERDETEKSI] "${directOutcome.value}" (Tipe: ${directOutcome.type})`);
       await db
         .from('tickets')
@@ -2357,7 +2434,7 @@ async function syncActiveChat(activeTicket) {
     // 2.1 JIKA TIKET INI MENDAPATKAN NOMOR TIKET RESMI CS ATAU RESOLUSI
     const isActualTicketFound =
       (directOutcome && directOutcome.type === 'ticket') ||
-      (activeTicket.ticket_number && /^[A-Z0-9]{8}$/.test(activeTicket.ticket_number));
+      isOfficialTicketCode(activeTicket.ticket_number);
     const confirmedNumber = directOutcome?.value || activeTicket.ticket_number;
 
     if (isActualTicketFound && confirmedNumber) {
@@ -2456,12 +2533,16 @@ async function syncActiveChat(activeTicket) {
       return;
     }
 
-    // 2.2 JIKA LAYANAN TERISOLIR (BELUM BAYAR), GANGGUAN MASSAL, ATAU PERUBAHAN DATA / BILLING SELESAI TERDETEKSI
+    // 2.2 JIKA LAYANAN TERISOLIR (BELUM BAYAR), GANGGUAN MASSAL, ATAU PERBAIKAN / DATA SELESAI TERDETEKSI
+    // Jangan tutup otomatis bila pesan terbaru CS masih bertanya/meminta data lanjutan dan belum mengirim salam penutup.
+    const latestCsAskingQuestion = isCsAskingFollowUp(latestCsBubble);
+    const csExplicitlyEnded = hasCsGoodbyePhrase(combinedCsText, false);
     const isSpecialResolution =
       directOutcome &&
       (directOutcome.type === 'billing' ||
         directOutcome.type === 'mass_outage' ||
-        directOutcome.type === 'data_updated');
+        directOutcome.type === 'data_updated') &&
+      (!latestCsAskingQuestion || csExplicitlyEnded);
 
     if (isSpecialResolution) {
       console.log(`\n📌 [RESOLUSI NON-TIKET] Terdeteksi status khusus: "${directOutcome.value}"`);
@@ -2573,7 +2654,7 @@ async function syncActiveChat(activeTicket) {
         (directOutcome && directOutcome.type === 'ticket' ? directOutcome.value : null) ||
         activeTicket.ticket_number ||
         directOutcome?.value;
-      const isActualTicket = resolvedNumber && /^[A-Z0-9]{8}$/.test(resolvedNumber);
+      const isActualTicket = isOfficialTicketCode(resolvedNumber);
       const finalStatus = isActualTicket ? 'ticket_issued' : 'closed';
       const finalOutcome = resolvedNumber || 'Sesi Diakhiri CS (Selesai)';
 
@@ -2603,7 +2684,6 @@ async function syncActiveChat(activeTicket) {
     // 4. BALASAN AI / ESCALATION UNTUK PERTANYAAN CS (JIKA CHAT BELUM BERAKHIR)
     const recentCsBubbles = csBubbles.slice(-4);
     const lastCsMessage = recentCsBubbles.join('\n');
-    const latestCsBubble = csBubbles[csBubbles.length - 1] || '';
 
     // Jika pesan CS TERBARU adalah pesan antrean otomatis ("seluruh agent sedang melayani..."),
     // tunggu sesuai waktu pengaturan AI (default 2 menit); jika belum ada chat lanjutan, kirim konfirmasi menunggu.
@@ -2737,13 +2817,20 @@ async function syncActiveChat(activeTicket) {
           console.log(`✅ [AI TERKIRIM] Berhasil membalas ke CS ICONNET: "${aiReply.text}"\n`);
 
           // Cek apakah percakapan mencapai akhir sesi (closing / nomor tiket keluar / kesimpulan hasil)
-          const fallbackOutcome = extractTicketOutcome(lastCsMessage);
-          const detectedOutcome =
-            aiReply.ticket_number || (fallbackOutcome ? fallbackOutcome.value : null);
+          const fallbackOutcome = extractTicketOutcome(lastCsMessage, ticketCategory);
+          const verifiedAiTicket =
+            aiReply.ticket_number &&
+            (isOfficialTicketCode(aiReply.ticket_number) || fallbackOutcome)
+              ? aiReply.ticket_number
+              : null;
+          const detectedOutcome = verifiedAiTicket || (fallbackOutcome ? fallbackOutcome.value : null);
 
-          // KUNCI PENGAMAN: Sesi HANYA boleh ditutup jika SUDAH ADA nomor tiket resmi atau output resolusi!
+          // KUNCI PENGAMAN: Sesi HANYA boleh ditutup jika SUDAH ADA nomor tiket resmi atau output resolusi valid & CS tidak lagi bertanya!
           const hasFinalOutcome = Boolean(detectedOutcome) || Boolean(activeTicket.ticket_number);
-          const isClosing = hasFinalOutcome && (aiReply.is_closing || Boolean(detectedOutcome));
+          const canCloseNow =
+            !isCsAskingFollowUp(latestCsBubble) ||
+            isOfficialTicketCode(detectedOutcome || activeTicket.ticket_number);
+          const isClosing = canCloseNow && hasFinalOutcome && (aiReply.is_closing || Boolean(detectedOutcome));
 
           if (detectedOutcome && detectedOutcome !== activeTicket.ticket_number) {
             console.log(`🎉 [OUTPUT / KESIMPULAN TIKET] Terdeteksi Output: "${detectedOutcome}"!`);
@@ -2758,7 +2845,7 @@ async function syncActiveChat(activeTicket) {
             await waitForCsSessionClose(page, aiReply.text, activeTicket);
 
             const finalNow = new Date().toISOString();
-            const isActualTicket = detectedOutcome && /^[A-Z0-9]{8}$/.test(detectedOutcome);
+            const isActualTicket = isOfficialTicketCode(detectedOutcome || activeTicket.ticket_number);
             const finalStatus = isActualTicket ? 'ticket_issued' : 'closed';
 
             await db
