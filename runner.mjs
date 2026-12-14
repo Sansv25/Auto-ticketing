@@ -3474,8 +3474,7 @@ async function startBotLoop() {
       // Cek dan picu pengiriman rekapan absensi harian otomatis jika waktu target tiba (~1 menit sekali)
       await checkAndTriggerDailyAttendanceRecap();
 
-      // Cek pembaruan bot otomatis dari GitHub (~2 menit sekali saat idle, atau langsung jika jendela lain sudah update disk)
-      if (!currentActiveTicketId) {
+      const maybeApplySelfUpdate = async () => {
         const diskVersionSha = readCurrentVersionSha();
         const updatedBySibling = Boolean(
           BOOT_VERSION_SHA && diskVersionSha && diskVersionSha !== BOOT_VERSION_SHA
@@ -3492,45 +3491,50 @@ async function startBotLoop() {
           } catch { }
         }
 
-        if (shouldSelfRestart) {
-          logEvent(
-            updatedBySibling
-              ? '\n🚀 [AUTO-UPDATE] File bot telah diperbarui oleh proses lain. Merestart otomatis ke versi terbaru...'
-              : '\n🚀 [AUTO-UPDATE] Versi baru bot berhasil diunduh dari GitHub! Merestart otomatis...'
-          );
+        if (!shouldSelfRestart) return false;
+
+        logEvent(
+          updatedBySibling
+            ? '\n🚀 [AUTO-UPDATE] File bot telah diperbarui oleh proses lain. Merestart otomatis ke versi terbaru...'
+            : '\n🚀 [AUTO-UPDATE] Versi baru bot berhasil diunduh dari GitHub! Merestart otomatis...'
+        );
+        try {
+          await setWorkerOffline();
+        } catch { }
+        if (persistentBrowser) {
           try {
-            await setWorkerOffline();
+            await Promise.race([
+              persistentBrowser.close(),
+              new Promise((r) => setTimeout(r, 4000)),
+            ]);
           } catch { }
-          if (persistentBrowser) {
-            try {
-              await Promise.race([
-                persistentBrowser.close(),
-                new Promise((r) => setTimeout(r, 4000)),
-              ]);
-            } catch { }
-            persistentBrowser = null;
-            persistentPage = null;
-          }
-          await new Promise((r) => setTimeout(r, 1000));
-          releaseProfileLock(getProfileDir());
-
-          if (process.env.BOT_LAUNCHER === 'bat') {
-            process.exit(42);
-          }
-
-          // Fallback jika dijalankan langsung via `node runner.mjs` tanpa launcher .bat
-          const child = spawn(
-            process.execPath,
-            [__filename, `--profile=${SELECTED_PROFILE}`],
-            {
-              cwd: __dirname,
-              stdio: 'inherit',
-              detached: true,
-            }
-          );
-          child.unref();
-          process.exit(0);
+          persistentBrowser = null;
+          persistentPage = null;
         }
+        await new Promise((r) => setTimeout(r, 1000));
+        releaseProfileLock(getProfileDir());
+
+        if (process.env.BOT_LAUNCHER === 'bat') {
+          process.exit(42);
+        }
+
+        // Fallback jika dijalankan langsung via `node runner.mjs` tanpa launcher .bat
+        const child = spawn(
+          process.execPath,
+          [__filename, `--profile=${SELECTED_PROFILE}`],
+          {
+            cwd: __dirname,
+            stdio: 'inherit',
+            detached: true,
+          }
+        );
+        child.unref();
+        process.exit(0);
+      };
+
+      // Cek pembaruan bot otomatis dari GitHub (~2 menit sekali saat idle, atau langsung jika jendela lain sudah update disk)
+      if (!currentActiveTicketId) {
+        if (await maybeApplySelfUpdate()) return;
       }
 
       // Pastikan identitas IG (ds_user_id) sudah terdeteksi
@@ -3580,6 +3584,9 @@ async function startBotLoop() {
         currentActiveTicketId = null;
         resumedAnnouncedTicketId = null;
         lastReportedChatSig = '';
+
+        // Cek pembaruan SEBELUM mengklaim tiket antrean berikutnya agar versi lama tidak memproses tiket baru
+        if (await maybeApplySelfUpdate()) return;
 
         // 2. Tidak ada tiket aktif milik bot ini -> klaim atomik antrean berikutnya
         const claimedTicket = await claimNextQueuedTicket();
