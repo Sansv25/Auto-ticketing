@@ -310,7 +310,7 @@ export function createBotCloudClients(config) {
     },
   });
 
-  // Supabase Client KHUSUS untuk Storage (`ticket-images`) & Broadcast (`tickets-realtime-feed`)
+  // Supabase Client KHUSUS untuk Broadcast (`tickets-realtime-feed`) & fallback Storage lama
   const supabaseRealtimeAndStorage = createClient(supabaseUrl, supabaseAnonKey, {
     auth: {
       persistSession: false,
@@ -318,13 +318,77 @@ export function createBotCloudClients(config) {
     },
   });
 
+  // Storage wrapper: prioritaskan Neon `public.evidence_files` & `/api/media`, lalu fallback ke Supabase Storage lama
+  const neonAwareStorage = {
+    from(bucket) {
+      const legacyBucket = supabaseRealtimeAndStorage.storage.from(bucket);
+      if (bucket !== 'ticket-images' && bucket !== 'evidence') {
+        return legacyBucket;
+      }
+
+      return {
+        ...legacyBucket,
+        async download(rawPath) {
+          const cleanPath = String(rawPath || '')
+            .trim()
+            .replace(/\\/g, '/')
+            .replace(/^\/+/, '');
+          const storedPath =
+            bucket === 'ticket-images' && !cleanPath.startsWith('ticket-images/')
+              ? `ticket-images/${cleanPath}`
+              : cleanPath;
+
+          // 1. Baca langsung dari tabel public.evidence_files di Neon via authenticated Data API
+          try {
+            const { data: row, error: dbErr } = await db
+              .from('evidence_files')
+              .select('data_base64, content_type')
+              .eq('path', storedPath)
+              .maybeSingle();
+
+            if (!dbErr && row?.data_base64) {
+              const buf = Buffer.from(row.data_base64, 'base64');
+              return {
+                data: new Blob([buf], { type: row.content_type || 'image/jpeg' }),
+                error: null,
+              };
+            }
+          } catch { }
+
+          // 2. Fallback: ambil lewat endpoint /api/media dengan Bearer JWT
+          try {
+            const token = await getAccessToken().catch(() => null);
+            if (token && siteUrl) {
+              const mediaUrl = `${siteUrl}/api/media?p=${encodeURIComponent(cleanPath)}&b=${encodeURIComponent(bucket)}`;
+              const res = await fetch(mediaUrl, {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              if (res.ok) {
+                const buf = Buffer.from(await res.arrayBuffer());
+                return {
+                  data: new Blob([buf], {
+                    type: res.headers.get('content-type') || 'image/jpeg',
+                  }),
+                  error: null,
+                };
+              }
+            }
+          } catch { }
+
+          // 3. Fallback terakhir untuk gambar lama yang masih tersimpan di Supabase Storage
+          return legacyBucket.download(rawPath);
+        },
+      };
+    },
+  };
+
   return {
     siteUrl,
     neonAuthUrl,
     neonDataApiUrl,
     supabaseUrl,
     db,
-    storage: supabaseRealtimeAndStorage.storage,
+    storage: neonAwareStorage,
     realtimeClient: supabaseRealtimeAndStorage,
     signInWithEmailPassword,
     refreshSessionToken,

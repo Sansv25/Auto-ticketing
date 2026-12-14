@@ -3,7 +3,8 @@
  * Sinkron dengan branch Cloudflare/Neon:
  * - Auth: Neon Auth (Better Auth via Cloudflare Workers /api/auth)
  * - Database: Neon Postgres Data API (@neon/postgrest-js)
- * - Storage & Realtime Broadcast: Supabase Storage (`ticket-images`) & Broadcast Channel
+ * - Storage: Neon `public.evidence_files` & `/api/media` (fallback Supabase Storage lama)
+ * - Realtime Broadcast: Supabase Broadcast Channel
  */
 
 import puppeteer from 'puppeteer-core';
@@ -1102,7 +1103,7 @@ async function dispatchTicket(ticket) {
     openingSent = true;
     console.log('   ✓ Teks pesan terkirim.');
 
-    // Upload foto keluhan jika ada (data di Neon, file gambar fisik tetap di Supabase Storage bucket ticket-images)
+    // Upload foto keluhan jika ada (prioritas Neon evidence_files /api/media, fallback Supabase Storage)
     const { data: images } = await db
       .from('ticket_images')
       .select('*')
@@ -1124,6 +1125,10 @@ async function dispatchTicket(ticket) {
             const buffer = Buffer.from(await fileData.arrayBuffer());
             fs.writeFileSync(tempPath, buffer);
             tempPaths.push(tempPath);
+          } else {
+            console.warn(
+              `   ⚠️ Gagal mengunduh foto (${img.storage_path}): ${downloadError?.message || 'Data gambar kosong'}`
+            );
           }
         }
 
@@ -1131,7 +1136,7 @@ async function dispatchTicket(ticket) {
           const fileInput = await page.$('input[type="file"]');
           if (fileInput) {
             await fileInput.uploadFile(...tempPaths);
-            await new Promise((r) => setTimeout(r, 2500));
+            await new Promise((r) => setTimeout(r, 3000));
 
             const sendClicked = await page.evaluate(() => {
               const buttons = Array.from(document.querySelectorAll('div[role="button"], button'));
@@ -1148,9 +1153,13 @@ async function dispatchTicket(ticket) {
             if (!sendClicked) {
               await page.keyboard.press('Enter');
             }
-            await new Promise((r) => setTimeout(r, 4000));
+            await new Promise((r) => setTimeout(r, 4500));
             console.log('   ✓ Foto berhasil dilampirkan.');
+          } else {
+            console.warn('   ⚠️ Input file upload Instagram DM tidak ditemukan di halaman.');
           }
+        } else {
+          console.warn('   ⚠️ Tidak ada file foto yang berhasil diunduh untuk dilampirkan.');
         }
       } catch (err) {
         console.warn('   ⚠️ Gagal upload foto otomatis:', err.message);
