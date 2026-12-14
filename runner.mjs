@@ -1925,7 +1925,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
       openingMsgIndex = minIdx;
       startIndex = minIdx;
     } else {
-      return { csBubbles: [], openingMsgIndex: -1 };
+      return { csBubbles: [], openingMsgIndex: -1, hasOutAfterLastCs: false };
     }
   } else if (
     openingMsgIndex === 0 &&
@@ -1935,6 +1935,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
   }
 
   const csBubbles = [];
+  let hasOutAfterLastCs = false;
 
   for (let i = startIndex; i < messages.length; i++) {
     const item = messages[i];
@@ -1985,6 +1986,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
 
     if (item.direction === 'out') {
+      hasOutAfterLastCs = true;
       if (options.syncManualOut !== false && !outBodies.has(normM)) {
         console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
         const { error: manualOutErr } = await db.from('ticket_messages').insert({
@@ -2075,10 +2077,13 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 
     if (csBubbles.length === 0 || csBubbles[csBubbles.length - 1] !== m) {
       csBubbles.push(m);
+      hasOutAfterLastCs = false;
+    } else if (csBubbles.length > 0 && csBubbles[csBubbles.length - 1] === m) {
+      hasOutAfterLastCs = false;
     }
   }
 
-  return { csBubbles, openingMsgIndex };
+  return { csBubbles, openingMsgIndex, hasOutAfterLastCs };
 }
 
 async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
@@ -2460,7 +2465,7 @@ async function syncActiveChat(activeTicket) {
     const messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
 
-    const { csBubbles } = await extractTicketCsBubbles(messages, activeTicket, {
+    const { csBubbles, hasOutAfterLastCs } = await extractTicketCsBubbles(messages, activeTicket, {
       syncManualOut: true,
       requireOpeningIndex: true,
     });
@@ -2767,7 +2772,23 @@ async function syncActiveChat(activeTicket) {
       return;
     }
 
+    let alreadyRepliedAfterLastCs = hasOutAfterLastCs;
+    if (!alreadyRepliedAfterLastCs) {
+      try {
+        const { data: latestDbMsgs } = await db
+          .from('ticket_messages')
+          .select('direction')
+          .eq('ticket_id', activeTicket.id)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (latestDbMsgs?.[0]?.direction === 'out') {
+          alreadyRepliedAfterLastCs = true;
+        }
+      } catch { }
+    }
+
     if (
+      !alreadyRepliedAfterLastCs &&
       lastCsMessage &&
       lastCsMessage !== lastAnsweredMessage &&
       ['in_conversation', 'needs_admin'].includes(activeTicket.status) &&
@@ -2871,13 +2892,15 @@ async function syncActiveChat(activeTicket) {
             console.warn('   ⚠️ Gagal mencatat balasan AI ke Neon DB:', aiInsertErr.message);
           }
 
+          const nextAiTurns = (activeTicket.ai_turns || 0) + 1;
           await db
             .from('tickets')
             .update({
-              ai_turns: (activeTicket.ai_turns || 0) + 1,
+              ai_turns: nextAiTurns,
               updated_at: new Date().toISOString(),
             })
             .eq('id', activeTicket.id);
+          activeTicket.ai_turns = nextAiTurns;
           await broadcastTicketEvent('update', activeTicket.id);
 
           lastAnsweredMessage = lastCsMessage;
