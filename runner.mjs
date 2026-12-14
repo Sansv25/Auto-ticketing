@@ -746,9 +746,9 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
 
 ATURAN PALING KRUSIAL:
 1. GAYA BAHASA ON POINT, SINGKAT, & TIDAK AMBIGU:
-   - Jawab langsung ke inti (to the point, 1-2 kalimat), sopan dan jelas.
+   - Jawab langsung ke inti (to the point, maksimal 1-2 kalimat ringkas), sopan dan jelas.
    - DILARANG KERAS mengklaim data/nomor sebagai milik pribadi atau menyebut "pelanggan saya", "nomor saya", "nomor kontak saya", "tagihan saya", "pembayaran saya", "status saya", atau "saya sudah membayar"!
-   - Gunakan sudut pandang netral/pelaporan: contoh "untuk nomor kontak terdaftar ...", "pembayaran sudah dilakukan ...", "status pembayaran sudah LUNAS", "akan diinfokan ke pelanggan".
+   - DILARANG menulis kaku/bertele-tele atau mengulang nama lengkap pelanggan, serta DILARANG memakai kata "pelanggan tersebut", "atas nama pelanggan tersebut", atau "minta bantuannya". Langsung sebut intinya (contoh: "Pembayaran bulan November 2026 sudah dilakukan (Rp 208.680, Invoice 109336007, status LUNAS). Nomor terdaftar +6283846576185. Mohon bantu Buatkan Tiket FDB agar status pembayaran tersinkronkan.").
    - DILARANG KERAS mengucapkan "terima kasih telah menjadi pelanggan setia ICONNET" atau meminta maaf atas kendala ("kami mohon maaf atas ketidaknyamanan").
    - DILARANG menyapa dengan nama akun IG pelapor kita sendiri (${myIgUsername ? `"Kak ${myIgUsername}", ` : ''}"Kak Artha", "Kak Semadi", dsb).
    - DILARANG mengulang atau menjiplak template salam pembuka CS.
@@ -889,17 +889,26 @@ KELUARAN HANYA JSON VALID:
         const escapedName = ticket.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const nameRegex = new RegExp(`\\b(?:Kak|Pak|Ibu|Bpk)\\s+${escapedName}\\b`, 'gi');
         parsed.text = parsed.text.replace(nameRegex, csSalutation).trim();
+        const redundantNameRegex = new RegExp(`\\b(?:pelanggan\\s+)?(?:atas\\s+nama\\s+)?${escapedName}\\b`, 'gi');
+        parsed.text = parsed.text.replace(redundantNameRegex, '').trim();
       }
 
-      // 3. Hindari klaim ambigu ("pelanggan saya", "nomor saya") dan rapikan spasi berulang
+      // 3. Hindari klaim ambigu ("pelanggan saya", "nomor saya") atau kata kaku ("pelanggan tersebut")
       parsed.text = parsed.text
+        .replace(/\batas\s+nama\s+pelanggan\s+tersebut\b/gi, '')
+        .replace(/\b(?:layanan|tagihan|pembayaran|status|data)\s+pelanggan\s+tersebut\b/gi, (m) =>
+          m.split(/\s+/)[0]
+        )
+        .replace(/\bpelanggan\s+tersebut\b/gi, '')
         .replace(/\bpelanggan\s+saya\b/gi, 'pelanggan')
         .replace(/\b(?:nomor\s+kontak|kontak)\s+saya\b/gi, 'nomor kontak terdaftar')
         .replace(/\bnomor\s+(?:telepon|telp|hp|wa|alternatif)?\s*saya\b/gi, 'nomor terdaftar')
         .replace(/\bsaya\s+(?:sudah|telah)\s+membayar\b/gi, 'pembayaran sudah dilakukan')
         .replace(/\bdata\s+pembayaran\s+saya\b/gi, 'data pembayaran terdaftar')
-        .replace(/\b(tagihan|pembayaran|status|layanan|internet)\s+saya\b/gi, '$1 pelanggan')
+        .replace(/\b(tagihan|pembayaran|status|layanan|internet)\s+saya\b/gi, '$1')
+        .replace(/\bminta\s+bantuannya\b/gi, 'mohon bantuannya')
         .replace(/\bKak\s+Kak\b/gi, 'Kak')
+        .replace(/\s+([.,!?])/g, '$1')
         .replace(/\s{2,}/g, ' ')
         .trim();
     } else {
