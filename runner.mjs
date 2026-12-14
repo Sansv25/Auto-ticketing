@@ -332,8 +332,26 @@ let spinnerIdx = 0;
 let lastReportedChatSig = '';
 
 function clearStatusLine() {
-  const width = process.stdout.columns || 80;
-  process.stdout.write('\r' + ' '.repeat(Math.max(0, width - 1)) + '\r');
+  if (process.stdout.isTTY) {
+    process.stdout.write('\r\x1b[2K');
+  } else {
+    process.stdout.write('\r');
+  }
+}
+
+function truncateToTerminalCols(str, maxCols) {
+  let cols = 0;
+  let out = '';
+  for (const ch of str) {
+    const cp = ch.codePointAt(0) || 0;
+    const chWidth = cp > 0x1f000 || (cp >= 0x2300 && cp <= 0x27bf) ? 2 : 1;
+    if (cols + chWidth > maxCols) {
+      return out.trimEnd() + '...';
+    }
+    cols += chWidth;
+    out += ch;
+  }
+  return out;
 }
 
 const originalLog = console.log;
@@ -356,10 +374,14 @@ function updateStatusLine(text) {
   const spinner = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
   const time = new Date().toLocaleTimeString();
   const width = process.stdout.columns || 80;
+  const maxCols = Math.max(20, width - 5);
   const raw = `[${time}] ${spinner} ${text}`;
-  const truncated = raw.length >= width ? raw.slice(0, width - 4) + '...' : raw;
-  const padding = ' '.repeat(Math.max(0, width - 1 - truncated.length));
-  process.stdout.write(`\r${truncated}${padding}`);
+  const line = truncateToTerminalCols(raw, maxCols);
+  if (process.stdout.isTTY) {
+    process.stdout.write(`\r\x1b[2K${line}`);
+  } else {
+    process.stdout.write(`\r${line}`);
+  }
 }
 
 // Cache pesan terakhir yang sudah dijawab agar tidak menjawab berulang-ulang
