@@ -412,17 +412,27 @@ function extractTicketOutcome(text) {
     }
   }
 
-  // 1b. Pola kedua: format 6-10 karakter (punya angka, atau pola 8 huruf kapital khas kode tiket R.../IN...)
-  const standaloneRegex = /\b([A-Za-z][A-Za-z0-9]{6,9})\b/g;
-  for (const match of text.matchAll(standaloneRegex)) {
-    const raw = match[1];
-    const candidate = raw.toUpperCase();
-    const looksLikeIconnetTicketPrefix =
-      raw === candidate &&
-      candidate.length === 8 &&
-      (/^(?:R|IN)[A-Z]{6,7}$/.test(candidate));
-    if ((/\d/.test(candidate) || looksLikeIconnetTicketPrefix) && !blacklist.has(candidate)) {
-      return { type: 'ticket', value: candidate };
+  // 1b. Pola kedua: format 6-10 karakter KAPITAL penuh (punya angka, atau pola 8 huruf kapital khas R.../IN...)
+  // Abaikan pesan konfirmasi data pelanggan ("Apakah sudah sesuai?") & nilai WiFi/Password/Email agar tidak salah deteksi (misal "iphone13")
+  const isConfirmationPrompt =
+    lower.includes('apakah sudah sesuai') ||
+    lower.includes('sudah sesuai?') ||
+    lower.includes('menyetujui perubahan') ||
+    lower.includes('setuju dengan perubahan');
+
+  if (!isConfirmationPrompt) {
+    const sanitizedForCode = text.replace(
+      /(?:nama\s*wifi|ssid|username|kata\s*sandi|password|sandi|email|e-mail|alamat)\s*(?:baru|terdaftar)?\s*[:=-]\s*[^\n]+/gi,
+      ' '
+    );
+    const standaloneRegex = /\b([A-Z][A-Z0-9]{6,9})\b/g;
+    for (const match of sanitizedForCode.matchAll(standaloneRegex)) {
+      const candidate = match[1];
+      const looksLikeIconnetTicketPrefix =
+        candidate.length === 8 && /^(?:R|IN)[A-Z]{6,7}$/.test(candidate);
+      if ((/\d/.test(candidate) || looksLikeIconnetTicketPrefix) && !blacklist.has(candidate)) {
+        return { type: 'ticket', value: candidate };
+      }
     }
   }
 
@@ -558,14 +568,13 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
   const latestOnly = (latestIncomingBubble || incomingMessage || '').trim();
   const latestLower = latestOnly.toLowerCase();
   const isDataConfirmationPrompt =
-    !extractTicketOutcome(latestOnly) &&
-    (latestLower.includes('apakah sudah sesuai') ||
-      latestLower.includes('apakah data sudah sesuai') ||
-      latestLower.includes('apakah data tersebut sudah sesuai') ||
-      latestLower.includes('sudah sesuai?') ||
-      latestLower.includes('apakah data sudah benar') ||
-      latestLower.includes('menyetujui perubahan') ||
-      latestLower.includes('setuju dengan perubahan'));
+    latestLower.includes('apakah sudah sesuai') ||
+    latestLower.includes('apakah data sudah sesuai') ||
+    latestLower.includes('apakah data tersebut sudah sesuai') ||
+    latestLower.includes('sudah sesuai?') ||
+    latestLower.includes('apakah data sudah benar') ||
+    latestLower.includes('menyetujui perubahan') ||
+    latestLower.includes('setuju dengan perubahan');
 
   if (isDataConfirmationPrompt) {
     const confirmText =
