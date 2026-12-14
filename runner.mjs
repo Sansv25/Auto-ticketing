@@ -583,7 +583,13 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
             lowerWithoutBillingCycle
           ))))
   ) {
-    return { type: 'data_updated', value: 'Perubahan Data / Billing Selesai Diproses' };
+    return {
+      type: 'data_updated',
+      value:
+        ticketCategory === 'fix_billing' || isFixBillingResolvedPhrase
+          ? 'Fix Billing Selesai / Layanan Aktif'
+          : 'Perubahan Data Selesai Diproses',
+    };
   }
 
   // 4c. Cek penolakan eksplisit CS (tidak bisa diproses / tidak dapat ditindaklanjuti)
