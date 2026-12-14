@@ -377,8 +377,17 @@ function buildFirstMessage(ticket) {
   if (ticket.email) parts.push(`Email: ${ticket.email}`);
   if (ticket.regional) parts.push(`Regional: ${ticket.regional}`);
   if (ticket.office) parts.push(`Kantor Perwakilan: ${ticket.office}`);
+  const complaintText = ticket.complaint || '-';
+  const lowerComplaint = complaintText.toLowerCase();
+  const isFixBilling =
+    complaintText.toUpperCase().includes('[KATEGORI: FIX BILLING]') ||
+    /(?:fix\s*billing|tanggal\s*bayar\s*terakhir)/.test(lowerComplaint);
+
   parts.push('');
-  parts.push(`Keluhan: ${ticket.complaint || '-'}`);
+  parts.push(`Keluhan: ${complaintText}`);
+  if (isFixBilling && !lowerComplaint.includes('tiket fdb')) {
+    parts.push('Permintaan: Buatkan Tiket FDB');
+  }
   if (ticket.alt_phone) parts.push(`cp alt ${ticket.alt_phone}`);
   return parts.join('\n');
 }
@@ -525,6 +534,7 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
     .replace(/siklus\s+tagihan[\s\S]{0,260}?(?:tanggal\s+6|akhir\s+bulan|setiap\s+bulan)/gi, ' ')
     .replace(/perubahan\s+pada\s+siklus\s+tagihan/gi, ' ');
   if (
+    ticketCategory !== 'fix_billing' &&
     !isAskingDataQuestion &&
     ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:ubah|perbarui|ganti|update|sesuaikan|proses)/.test(
       lowerWithoutBillingCycle
@@ -624,7 +634,7 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
   if (isDataConfirmationPrompt) {
     const confirmText =
       ticketCategory === 'fix_billing'
-        ? `Baik ${csSalutation}, sudah sesuai. Silakan dibantu tindak lanjuti ya Kak. Terima kasih.`
+        ? `Baik ${csSalutation}, sudah sesuai. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`
         : `Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih.`;
     return {
       action: 'reply',
@@ -632,6 +642,45 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       is_closing: false,
       ticket_number: null,
     };
+  }
+
+  const contactInfo = ticket.alt_phone
+    ? `nomor alternatif di ${ticket.alt_phone} dan nomor WhatsApp di ${ticket.phone || '-'}`
+    : `nomor WhatsApp/telepon di ${ticket.phone || '-'}`;
+
+  if (ticketCategory === 'fix_billing') {
+    const existingOutcome = extractTicketOutcome(incomingMessage, 'fix_billing');
+    if (!existingOutcome || existingOutcome.type !== 'ticket') {
+      const asksAltPhone =
+        /(?:nomor|no\.?)\s*(?:telepon|telp|hp|wa|kontak)?\s*alternatif|alternatif\s*yang\s*dapat\s*kami\s*hubungi/i.test(
+          latestOnly
+        );
+      if (asksAltPhone) {
+        return {
+          action: 'reply',
+          text: `Baik ${csSalutation}, untuk ${contactInfo}. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`,
+          is_closing: false,
+          ticket_number: null,
+        };
+      }
+
+      const asksSpecificMissingData =
+        /\b(?:mohon|dibantu|harap|silakan|tolong)\s+(?:untuk\s+|bantu\s+|dibantu\s+)?(?:informasikan|kirimkan|lampirkan)\s+(?:bukti|foto|nomor|no\.?|id|email|tanggal|invoice|nominal|kendala)/i.test(
+          latestLower
+        );
+      if (!asksSpecificMissingData) {
+        const fdbText =
+          (ticket.ai_turns || 0) > 0
+            ? `Baik ${csSalutation}, mohon tetap dibantu Buatkan Tiket FDB ya Kak agar billing pelanggan dapat disinkronkan. Terima kasih.`
+            : `Baik ${csSalutation}, mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`;
+        return {
+          action: 'reply',
+          text: fdbText,
+          is_closing: false,
+          ticket_number: null,
+        };
+      }
+    }
   }
 
   // Cek apakah tiket memiliki foto lampiran di database Neon
@@ -644,10 +693,6 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     hasImages = Boolean(ticketImages && ticketImages.length > 0);
   } catch { }
 
-  const contactInfo = ticket.alt_phone
-    ? `nomor alternatif di ${ticket.alt_phone} dan nomor WhatsApp di ${ticket.phone || '-'}`
-    : `nomor WhatsApp/telepon di ${ticket.phone || '-'}`;
-
   const photoInfo = hasImages
     ? 'foto lampu indikator modem dan nomor SN di bagian belakang sudah kami kirimkan di atas ya Kak'
     : 'untuk foto saat ini belum dapat kami lampirkan';
@@ -656,7 +701,7 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     ticketCategory === 'ubah_data'
       ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${ticket.complaint || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
       : ticketCategory === 'fix_billing'
-      ? `Baik ${csSalutation}, kendala penyesuaian/sinkronisasi billing pelanggan sesuai rincian (${ticket.complaint || 'fix billing'}). Untuk ${contactInfo}. Mohon bantuannya untuk dicek dan ditindaklanjuti ya Kak. Terima kasih.`
+      ? `Baik ${csSalutation}, mohon bantuannya untuk Buatkan Tiket FDB agar billing pelanggan sesuai rincian (${ticket.complaint || 'fix billing'}) dapat disinkronkan. Untuk ${contactInfo}. Terima kasih.`
       : `Baik ${csSalutation}, kendala ${ticket.complaint || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
 
   const categoryGuidance =
@@ -664,8 +709,8 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
    - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
-      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian kendala billing & tanggal bayar terakhir pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
-   - Jika CS hanya menyapa, berterima kasih atas data, meminta maaf atas kendala pada tagihan, atau menyampaikan info umum siklus tagihan TANPA menyelesaikan pengecekan, balas dengan menegaskan detail pembayaran yang sudah dilaporkan dan kontak (${contactInfo}), lalu WAJIB set is_closing: false dan ticket_number: null.`
+      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Tujuan utama adalah meminta CS: "Buatkan Tiket FDB" sampai nomor tiket baru keluar.
+   - Jika CS menjelaskan ketentuan siklus tagihan, menyapa, meminta maaf, atau menjawab hal umum TANPA menerbitkan nomor tiket baru, WAJIB jawab dengan meminta CS "Buatkan Tiket FDB" serta set is_closing: false dan ticket_number: null.`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
    - Kondisi modem: Jawab "${statusIndikatorText}".
