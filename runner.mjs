@@ -740,12 +740,14 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
    - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
       ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah.
+   - INGAT: Data lengkap (Invoice, nominal, tanggal bayar, status LUNAS, nomor WA) SUDAH terkirim di pesan pembuka paling atas. JANGAN ulangi semua angka/data itu lagi kecuali CS menanyakannya!
    - Baca pesan CS dengan cermat dan sesuaikan jawaban secara alami:
-     1) Jika CS hanya menyapa, menjelaskan ketentuan umum siklus tagihan (tanggal 25/akhir bulan/tanggal 6), atau menyebut status terisolir/belum bayar padahal pada DATA PELANGGAN sudah LUNAS: jelaskan singkat bahwa pelanggan sudah membayar sesuai rincian di Keluhan dan minta CS membantu "Buatkan Tiket FDB", lalu set is_closing: false, ticket_number: null.
-     2) Jika CS menanyakan nomor kontak alternatif atau mengonfirmasi data ("Apakah sudah sesuai?"): jawab sesuai data (${contactInfo} / sudah sesuai) dan minta dibantu proses Fix Billing / Buatkan Tiket FDB, lalu set is_closing: false, ticket_number: null.
-     3) Jika CS menginformasikan periode penggunaan/tagihan sudah disesuaikan, sudah sesuai (bukan bertanya "apakah sudah sesuai?"), layanan sudah aktif kembali, atau bertanya "Apakah ada hal lain yang dapat kami bantu?": ucapkan terima kasih penutup dengan ramah dan akhiri "${timeContext.greeting}!" (JANGAN meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"), WAJIB set is_closing: true, dan ticket_number: "Periode Tagihan Sudah Sesuai" (atau "Fix Billing Selesai / Layanan Aktif").
-     4) Jika CS menolak atau menjelaskan alasan spesifik mengapa tidak bisa diproses/dibuatkan tiket FDB (misal layanan downgrade/tagihan baru memang wajib bayar atau "tidak dapat kami tindaklanjuti"): JANGAN MEMAKSA meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"! Terima penjelasan CS dengan sopan, sampaikan akan diinfokan ke pelanggan, akhiri "${timeContext.greeting}!", WAJIB set is_closing: true, dan ticket_number: "Tidak Dapat Ditindaklanjuti CS".
-     5) Jika CS memberikan nomor tiket resmi baru (kode 8 karakter seperti RPH...): set is_closing: true dan ticket_number: "[KODE_TIKET]".`
+     1) Jika CS hanya menyapa ("dengan ... yang akan membantu"), berterima kasih atas data ("terima kasih atas data yang disampaikan"), atau meminta maaf atas kendala: balas SUPER SINGKAT 1 kalimat saja TANPA mengulang invoice/nominal/nomor HP (contoh: "Baik ${csSalutation}, terima kasih. Mohon bantuannya untuk cek dan Buatkan Tiket FDB ya Kak."). Set is_closing: false, ticket_number: null.
+     2) Jika CS menjelaskan ketentuan umum siklus tagihan (tanggal 25/akhir bulan/tanggal 6) atau menyebut status isolir/belum bayar padahal sudah LUNAS: balas singkat TANPA spam invoice/HP (contoh: "Baik ${csSalutation}, pembayarannya sudah dilakukan (status LUNAS). Mohon bantu Buatkan Tiket FDB agar statusnya tersinkronkan ya Kak."), set is_closing: false, ticket_number: null.
+     3) Jika CS secara spesifik menanyakan nomor kontak alternatif atau mengonfirmasi data ("Apakah sudah sesuai?"): jawab hanya yang ditanyakan (${contactInfo} / "sudah sesuai") + minta diproses / Buatkan Tiket FDB, set is_closing: false, ticket_number: null.
+     4) Jika CS menginformasikan periode penggunaan/tagihan sudah disesuaikan, sudah sesuai (bukan bertanya "apakah sudah sesuai?"), layanan sudah aktif kembali, atau bertanya "Apakah ada hal lain yang dapat kami bantu?": ucapkan terima kasih penutup dengan ramah dan akhiri "${timeContext.greeting}!" (JANGAN meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"), WAJIB set is_closing: true, dan ticket_number: "Periode Tagihan Sudah Sesuai" (atau "Fix Billing Selesai / Layanan Aktif").
+     5) Jika CS menolak atau menjelaskan alasan spesifik mengapa tidak bisa diproses/dibuatkan tiket FDB (misal layanan downgrade/tagihan baru memang wajib bayar atau "tidak dapat kami tindaklanjuti"): JANGAN MEMAKSA meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"! Terima penjelasan CS dengan sopan, sampaikan akan diinfokan ke pelanggan, akhiri "${timeContext.greeting}!", WAJIB set is_closing: true, dan ticket_number: "Tidak Dapat Ditindaklanjuti CS".
+     6) Jika CS memberikan nomor tiket resmi baru (kode 8 karakter seperti RPH...): set is_closing: true dan ticket_number: "[KODE_TIKET]".`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
    - Kondisi modem: Jawab "${statusIndikatorText}".
@@ -754,10 +756,12 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
   const prompt = `Kamu sedang chat ke Customer Service (CS) ICONNET untuk melaporkan/menindaklanjuti kendala layanan pelanggan atas nama "${ticket.name}".
 
 ATURAN PALING KRUSIAL:
-1. GAYA BAHASA ON POINT, SINGKAT, & TIDAK AMBIGU:
-   - Jawab langsung ke inti (to the point, maksimal 1-2 kalimat ringkas), sopan dan jelas.
+1. GAYA BAHASA ON POINT, ANTI-SPAM DATA, & TIDAK AMBIGU:
+   - Jawab langsung ke inti (to the point, maksimal 1-2 kalimat ringkas), sopan, alami, dan jelas.
+   - DILARANG SPAM / MENGULANG DATA: Data pelanggan (ID, invoice, nominal, tanggal bayar, nomor WA) SUDAH dikirim lengkap di chat pembuka paling atas dan sudah dibaca CS. JANGAN mengulang nomor invoice, nominal, tanggal bayar, atau nomor telepon lagi KECUALI CS secara eksplisit menanyakannya!
+   - Jika CS hanya menyapa, berterima kasih atas data yang disampaikan, atau meminta maaf atas kendala -> cukup balas 1 kalimat singkat natural (contoh: "Baik ${csSalutation}, terima kasih banyak. Mohon dibantu proses pengecekannya ya Kak.") tanpa membuang data lagi.
    - DILARANG KERAS mengklaim data/nomor sebagai milik pribadi atau menyebut "pelanggan saya", "nomor saya", "nomor kontak saya", "tagihan saya", "pembayaran saya", "status saya", atau "saya sudah membayar"!
-   - DILARANG menulis kaku/bertele-tele atau mengulang nama lengkap pelanggan, serta DILARANG memakai kata "pelanggan tersebut", "atas nama pelanggan tersebut", atau "minta bantuannya". Langsung sebut intinya (contoh: "Pembayaran bulan November 2026 sudah dilakukan (Rp 208.680, Invoice 109336007, status LUNAS). Nomor terdaftar +6283846576185. Mohon bantu Buatkan Tiket FDB agar status pembayaran tersinkronkan.").
+   - DILARANG menulis kaku/bertele-tele, mengulang nama lengkap pelanggan, atau memakai kata "pelanggan tersebut", "atas nama pelanggan tersebut", maupun "minta bantuannya".
    - DILARANG KERAS mengucapkan "terima kasih telah menjadi pelanggan setia ICONNET" atau meminta maaf atas kendala ("kami mohon maaf atas ketidaknyamanan").
    - DILARANG menyapa dengan nama akun IG pelapor kita sendiri (${myIgUsername ? `"Kak ${myIgUsername}", ` : ''}"Kak Artha", "Kak Semadi", dsb).
    - DILARANG mengulang atau menjiplak template salam pembuka CS.
@@ -838,7 +842,7 @@ KELUARAN HANYA JSON VALID:
             content:
               ticketCategory === 'gangguan'
                 ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala: ${statusIndikatorText}, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
-                : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan on-point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} (${contactInfo}). Abaikan pertanyaan lama di konteks sebelumnya (misal permintaan nomor telepon jika CS sudah berterima kasih/melanjutkan topik lain). DILARANG menyebut "pelanggan saya", "nomor saya", "kontak saya", "tagihan saya", "status saya", atau lampu indikator/foto modem kecuali CS memintanya di pesan terbaru. Gunakan kalimat netral ("pembayaran sudah dilakukan", "kontak terdaftar di ...", "akan diinfokan ke pelanggan"). Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. Kembalikan format JSON saja.`,
+                : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan natural (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'}. Catatan: seluruh rincian pelanggan sudah dikirim di pesan pembuka paling atas, jadi JANGAN spam mengulang nomor telepon/invoice/nominal kecuali CS menanyakannya di pesan terbaru. Jika CS hanya berterima kasih atas data atau meminta maaf atas kendala, cukup balas singkat 1 kalimat (mis. "Oke Kak, terima kasih. Mohon dibantu proses ya Kak."). Abaikan pertanyaan lama di konteks sebelumnya. DILARANG menyebut "pelanggan saya", "nomor saya", "pelanggan tersebut", atau lampu modem. Jika CS sudah menyelesaikan penyesuaian atau menolak dengan alasan jelas, tutup ramah (is_closing: true). Kembalikan format JSON saja.`,
           },
         ],
         temperature: 0.1,
@@ -926,8 +930,8 @@ KELUARAN HANYA JSON VALID:
         )
         .replace(/\bpelanggan\s+tersebut\b/gi, '')
         .replace(/\bpelanggan\s+saya\b/gi, 'pelanggan')
-        .replace(/\b(?:nomor\s+kontak|kontak)\s+saya\b/gi, 'nomor kontak terdaftar')
-        .replace(/\bnomor\s+(?:telepon|telp|hp|wa|alternatif)?\s*saya\b/gi, 'nomor terdaftar')
+        .replace(/\bnomor(?:\s+(?:telepon|telp|hp|wa|kontak|alternatif|utama|terdaftar)){0,3}\s+saya\b/gi, 'nomor terdaftar')
+        .replace(/\b(?:no\.?\s*(?:hp|telp|wa|telepon)|kontak)(?:\s+(?:alternatif|utama))?\s+saya\b/gi, 'nomor kontak terdaftar')
         .replace(/\bsaya\s+(?:sudah|telah)\s+membayar\b/gi, 'pembayaran sudah dilakukan')
         .replace(/\bdata\s+pembayaran\s+saya\b/gi, 'data pembayaran terdaftar')
         .replace(/\b(tagihan|pembayaran|status|layanan|internet)\s+saya\b/gi, '$1')
