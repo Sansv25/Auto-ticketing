@@ -425,15 +425,19 @@ function isCsAskingFollowUp(text) {
   if (!text) return false;
   const lower = String(text).toLowerCase().trim();
   if (!lower) return false;
-  if (lower.includes('?')) return true;
+  const cleanedForFollowUp = lower
+    .replace(/apakah\s+ada\s+(?:hal|informasi)?\s*lain[\s\S]{0,60}?dapat\s+(?:kami\s+)?bantu\??/gi, ' ')
+    .replace(/ada\s+(?:hal\s+)?lagi\s+yang\s+(?:dapat|bisa)\s+kami\s+bantu\??/gi, ' ')
+    .trim();
+  if (cleanedForFollowUp.includes('?')) return true;
   if (
     /\b(?:mohon|dibantu|harap|silakan|tolong)\s+(?:untuk\s+|bantu\s+|dibantu\s+)?(?:informasikan|diinformasikan|kirimkan|dikirimkan|lampirkan|dilampirkan|konfirmasi(?:kan)?|lengkapi|melengkapi)\b/i.test(
-      lower
+      cleanedForFollowUp
     )
   ) {
     return true;
   }
-  return /\bapakah\s+(?:sudah\s+sesuai|data\s+sudah|bisa|dapat|masih)\b/i.test(lower);
+  return /\bapakah\s+(?:sudah\s+sesuai|data\s+sudah|bisa|dapat|masih)\b/i.test(cleanedForFollowUp);
 }
 
 function extractTicketOutcome(text, ticketCategory = 'gangguan') {
@@ -555,18 +559,29 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
   const lowerWithoutBillingCycle = lower
     .replace(/siklus\s+tagihan[\s\S]{0,260}?(?:tanggal\s+6|akhir\s+bulan|setiap\s+bulan)/gi, ' ')
     .replace(/perubahan\s+pada\s+siklus\s+tagihan/gi, ' ');
-  if (
-    ticketCategory !== 'fix_billing' &&
+  const isFixBillingResolvedPhrase =
     !isAskingDataQuestion &&
-    ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:ubah|perbarui|ganti|update|sesuaikan|proses)/.test(
+    (/(?:periode\s+penggunaan|layanan\s+iconnet|jaringan\s+iconnet|status\s+pembayaran|tagihan(?:\s+yang\s+terbit)?)[\s\S]{0,120}(?:sudah|telah)\s+(?:kami\s+|bantu\s+|berhasil\s+)?(?:di\s*)?(?:sesuaikan|aktifkan|normalkan|perbarui|update|proses)/.test(
       lowerWithoutBillingCycle
-    ) &&
-      /(?:password|kata\s*sandi|wifi|ssid|email|e-mail|nomor|no\.?\s*(?:hp|telp|wa|telepon)|data|billing|tagihan)/.test(
+    ) ||
+      /(?:sudah|telah)\s+(?:kami\s+|bantu\s+)?(?:di\s*)?(?:sesuaikan|aktifkan|normalkan)[\s\S]{0,80}(?:periode\s+penggunaan|sampai\s+(?:dengan\s+)?akhir\s+bulan|keadaan\s+aktif|aktif\s+kembali)/.test(
         lowerWithoutBillingCycle
-      )) ||
-      /(?:password\s*(?:wifi)?|nama\s*wifi|ssid|email|nomor|data)\s+(?:sudah|telah)\s+(?:berhasil\s+)?(?:diubah|diperbarui|diganti|terubah|diproses)/.test(
-        lowerWithoutBillingCycle
-      ))
+      ) ||
+      /\b(?:saat\s+ini\s+)?dalam\s+keadaan\s+aktif\b/.test(lowerWithoutBillingCycle));
+
+  if (
+    !isAskingDataQuestion &&
+    (isFixBillingResolvedPhrase ||
+      (ticketCategory !== 'fix_billing' &&
+        ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:di\s*)?(?:ubah|perbarui|ganti|update|sesuaikan|proses|aktifkan|normalkan)/.test(
+          lowerWithoutBillingCycle
+        ) &&
+          /(?:password|kata\s*sandi|wifi|ssid|email|e-mail|nomor|no\.?\s*(?:hp|telp|wa|telepon)|data|billing|tagihan|layanan)/.test(
+            lowerWithoutBillingCycle
+          )) ||
+          /(?:password\s*(?:wifi)?|nama\s*wifi|ssid|email|nomor|data)\s+(?:sudah|telah)\s+(?:berhasil\s+)?(?:di\s*)?(?:ubah|perbarui|ganti|terubah|proses)/.test(
+            lowerWithoutBillingCycle
+          ))))
   ) {
     return { type: 'data_updated', value: 'Perubahan Data / Billing Selesai Diproses' };
   }
@@ -684,6 +699,14 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
 
   if (ticketCategory === 'fix_billing') {
     const existingOutcome = extractTicketOutcome(latestOnly, 'fix_billing') || extractTicketOutcome(incomingMessage, 'fix_billing');
+    if (existingOutcome?.type === 'data_updated') {
+      return {
+        action: 'reply',
+        text: `Baik ${csSalutation}, sudah cukup dan terima kasih banyak atas bantuannya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`,
+        is_closing: true,
+        ticket_number: existingOutcome.value,
+      };
+    }
     if (existingOutcome?.type === 'rejected') {
       return {
         action: 'reply',
@@ -712,7 +735,9 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
           latestLower
         );
       const isSpecificBillingReason =
-        /(?:downgrade|layanan\s+baru|tagihan\s+baru|wajib\s+dilakukan\s+pembayaran)/i.test(latestLower);
+        /(?:downgrade|layanan\s+baru|tagihan\s+baru|wajib\s+dilakukan\s+pembayaran|apakah\s+ada\s+(?:hal|informasi)?\s*lain\s+yang\s+(?:dapat|bisa)\s+kami\s+bantu)/i.test(
+          latestLower
+        );
 
       if (!asksSpecificMissingData && !isSpecificBillingReason && (ticket.ai_turns || 0) < 2) {
         const fdbText =
