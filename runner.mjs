@@ -571,6 +571,18 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
     return { type: 'data_updated', value: 'Perubahan Data / Billing Selesai Diproses' };
   }
 
+  // 4c. Cek penolakan eksplisit CS (tidak bisa diproses / tidak dapat ditindaklanjuti)
+  const hasExplicitRefusal =
+    /(?:tidak|belum|tdk|blm|gak|gk)\s+(?:dapat|bisa)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+)?(?:tindak\s*lanjuti|diproses|proses|dibuatkan(?:\s*tiket)?|buatkan(?:\s*tiket)?|diajukan|diperpanjang|perpanjang|ubah|ganti|sesuaikan)/i.test(
+      text
+    ) ||
+    /(?:permohonan|permintaan|pengajuan|perubahan|perpanjangan|tiket)\s+(?:tersebut\s+)?(?:tidak|belum)\s+(?:dapat|bisa)\s+(?:kami\s+)?(?:proses|tindak\s*lanjuti|buatkan|setujui|lakukan)/i.test(
+      text
+    );
+  if (hasExplicitRefusal) {
+    return { type: 'rejected', value: 'Tidak Dapat Ditindaklanjuti CS' };
+  }
+
   // 5. Cek chat diakhiri oleh CS (hanya jika tidak ditemukan tiket atau output resolusi lain)
   if (
     lower.includes('chat akan kami akhiri') ||
@@ -671,7 +683,16 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     : `nomor WhatsApp/telepon di ${ticket.phone || '-'}`;
 
   if (ticketCategory === 'fix_billing') {
-    const existingOutcome = extractTicketOutcome(incomingMessage, 'fix_billing');
+    const existingOutcome = extractTicketOutcome(latestOnly, 'fix_billing') || extractTicketOutcome(incomingMessage, 'fix_billing');
+    if (existingOutcome?.type === 'rejected') {
+      return {
+        action: 'reply',
+        text: `Baik ${csSalutation}, terima kasih banyak atas penjelasan dan konfirmasinya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`,
+        is_closing: true,
+        ticket_number: existingOutcome.value,
+      };
+    }
+
     if (!existingOutcome || existingOutcome.type !== 'ticket') {
       const asksAltPhone =
         /(?:nomor|no\.?)\s*(?:telepon|telp|hp|wa|kontak)?\s*alternatif|alternatif\s*yang\s*dapat\s*kami\s*hubungi/i.test(
@@ -690,7 +711,10 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
         /\b(?:mohon|dibantu|harap|silakan|tolong)\s+(?:untuk\s+|bantu\s+|dibantu\s+)?(?:informasikan|kirimkan|lampirkan)\s+(?:bukti|foto|nomor|no\.?|id|email|tanggal|invoice|nominal|kendala)/i.test(
           latestLower
         );
-      if (!asksSpecificMissingData) {
+      const isSpecificBillingReason =
+        /(?:downgrade|layanan\s+baru|tagihan\s+baru|wajib\s+dilakukan\s+pembayaran)/i.test(latestLower);
+
+      if (!asksSpecificMissingData && !isSpecificBillingReason && (ticket.ai_turns || 0) < 2) {
         const fdbText =
           (ticket.ai_turns || 0) > 0
             ? `Baik ${csSalutation}, mohon tetap dibantu Buatkan Tiket FDB ya Kak agar billing pelanggan dapat disinkronkan. Terima kasih.`
@@ -731,8 +755,9 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       ? `   - KATEGORI TIKET: UBAH DATA PELANGGAN (bukan gangguan jaringan). Jangan mengarang tentang restart modem atau lampu LOS merah. Jawab sesuai rincian permintaan ubah data pada kolom Keluhan (${ticket.complaint || '-'}) dan kontak (${contactInfo}).
    - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
-      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah. Tujuan utama adalah meminta CS: "Buatkan Tiket FDB" sampai nomor tiket baru keluar.
-   - Jika CS menjelaskan ketentuan siklus tagihan, menyapa, meminta maaf, atau menjawab hal umum TANPA menerbitkan nomor tiket baru, WAJIB jawab dengan meminta CS "Buatkan Tiket FDB" serta set is_closing: false dan ticket_number: null.`
+      ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah.
+   - Jika CS hanya menyapa atau menyampaikan ketentuan umum siklus tagihan TANPA alasan penolakan spesifik, minta dengan sopan "Buatkan Tiket FDB" (is_closing: false, ticket_number: null).
+   - PENTING: Jika CS sudah menjelaskan alasan spesifik mengapa tidak bisa diproses (misal: layanan downgrade/tagihan baru wajib bayar atau "tidak dapat kami tindaklanjuti"), DILARANG MEMAKSA Buatkan Tiket FDB lagi! Ucapkan terima kasih atas penjelasannya dengan sopan.`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
    - Kondisi modem: Jawab "${statusIndikatorText}".
@@ -2613,7 +2638,8 @@ async function syncActiveChat(activeTicket) {
       directOutcome &&
       (directOutcome.type === 'billing' ||
         directOutcome.type === 'mass_outage' ||
-        directOutcome.type === 'data_updated') &&
+        directOutcome.type === 'data_updated' ||
+        directOutcome.type === 'rejected') &&
       (!latestCsAskingQuestion || csExplicitlyEnded);
 
     if (isSpecialResolution) {
@@ -2632,6 +2658,7 @@ async function syncActiveChat(activeTicket) {
           (m.body || '').toLowerCase().includes('sudah cukup') ||
           (m.body || '').toLowerCase().includes('akan kami koordinasikan ke pelanggan') ||
           (m.body || '').toLowerCase().includes('akan kami informasikan ke pelanggan') ||
+          (m.body || '').toLowerCase().includes('terima kasih banyak atas penjelasan') ||
           (m.body || '').toLowerCase().includes('kami tunggu proses normalisasinya')
       );
 
@@ -2655,6 +2682,8 @@ async function syncActiveChat(activeTicket) {
           replyMsg = `Baik Kak, sudah cukup dan terima kasih atas informasinya terkait pemeliharaan/gangguan massal. Kami tunggu proses normalisasinya Kak. ${timeCtx.greeting}!`;
         } else if (directOutcome.type === 'data_updated') {
           replyMsg = `Baik Kak, sudah cukup dan terima kasih banyak atas bantuannya. Akan kami informasikan ke pelanggan. ${timeCtx.greeting}!`;
+        } else if (directOutcome.type === 'rejected') {
+          replyMsg = `Baik Kak, terima kasih banyak atas penjelasan dan konfirmasinya. Akan kami informasikan ke pelanggan. ${timeCtx.greeting}!`;
         }
 
         console.log(`💬 [KIRIM BALASAN RESOLUSI] Mengirim balasan ke CS: "${replyMsg}"`);
