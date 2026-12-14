@@ -487,7 +487,7 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
       strippedForBilling
     );
 
-  if (hasExplicitIsolationOrArrears || hasPaymentInstruction) {
+  if (ticketCategory !== 'fix_billing' && (hasExplicitIsolationOrArrears || hasPaymentInstruction)) {
     return { type: 'billing', value: 'Belum Bayar / Tagihan Tertunggak' };
   }
 
@@ -672,7 +672,7 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
         const fdbText =
           (ticket.ai_turns || 0) > 0
             ? `Baik ${csSalutation}, mohon tetap dibantu Buatkan Tiket FDB ya Kak agar billing pelanggan dapat disinkronkan. Terima kasih.`
-            : `Baik ${csSalutation}, mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`;
+            : `Baik ${csSalutation}, pelanggan sudah melakukan pembayaran sesuai data di atas. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`;
         return {
           action: 'reply',
           text: fdbText,
