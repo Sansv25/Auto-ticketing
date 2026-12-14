@@ -553,12 +553,19 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
   // 4b. Cek perubahan data / ubah password / email / nomor / fix billing sudah selesai diproses CS
   const isAskingDataQuestion =
     lower.includes('apakah sudah sesuai') ||
+    /apakah\s+[^?\n]{0,40}sudah\s+sesuai/i.test(lower) ||
     lower.includes('sudah sesuai?') ||
     lower.includes('menyetujui perubahan') ||
     lower.includes('konfirmasi kembali');
   const lowerWithoutBillingCycle = lower
     .replace(/siklus\s+tagihan[\s\S]{0,260}?(?:tanggal\s+6|akhir\s+bulan|setiap\s+bulan)/gi, ' ')
     .replace(/perubahan\s+pada\s+siklus\s+tagihan/gi, ' ');
+  const isPeriodAlreadyMatched =
+    !isAskingDataQuestion &&
+    !lowerWithoutBillingCycle.includes('lakukan pembayaran terlebih dahulu') &&
+    /(?:periode\s+(?:tagihan|penggunaan|pembayaran)|status\s+pembayaran|tagihan(?:nya)?|pembayaran(?:nya)?|billing(?:nya)?)\s+(?:saat\s+ini\s+|memang\s+|juga\s+)?(?:sudah|telah)\s+sesuai\b/i.test(
+      lowerWithoutBillingCycle
+    );
   const isFixBillingResolvedPhrase =
     !isAskingDataQuestion &&
     (/(?:periode\s+penggunaan|layanan\s+iconnet|jaringan\s+iconnet|status\s+pembayaran|tagihan(?:\s+yang\s+terbit)?)[\s\S]{0,120}(?:sudah|telah)\s+(?:kami\s+|bantu\s+|berhasil\s+)?(?:di\s*)?(?:sesuaikan|aktifkan|normalkan|perbarui|update|proses)/.test(
@@ -571,7 +578,8 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
 
   if (
     !isAskingDataQuestion &&
-    (isFixBillingResolvedPhrase ||
+    (isPeriodAlreadyMatched ||
+      isFixBillingResolvedPhrase ||
       (ticketCategory !== 'fix_billing' &&
         ((/(?:sudah|telah)\s+(?:kami\s+|bantu\s+|kami\s+bantu\s+|berhasil\s+)?(?:di\s*)?(?:ubah|perbarui|ganti|update|sesuaikan|proses|aktifkan|normalkan)/.test(
           lowerWithoutBillingCycle
@@ -585,10 +593,11 @@ function extractTicketOutcome(text, ticketCategory = 'gangguan') {
   ) {
     return {
       type: 'data_updated',
-      value:
-        ticketCategory === 'fix_billing' || isFixBillingResolvedPhrase
-          ? 'Fix Billing Selesai / Layanan Aktif'
-          : 'Perubahan Data Selesai Diproses',
+      value: isPeriodAlreadyMatched
+        ? 'Periode Tagihan Sudah Sesuai'
+        : ticketCategory === 'fix_billing' || isFixBillingResolvedPhrase
+        ? 'Fix Billing Selesai / Layanan Aktif'
+        : 'Perubahan Data Selesai Diproses',
     };
   }
 
@@ -734,7 +743,7 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
    - Baca pesan CS dengan cermat dan sesuaikan jawaban secara alami:
      1) Jika CS hanya menyapa, menjelaskan ketentuan umum siklus tagihan (tanggal 25/akhir bulan/tanggal 6), atau menyebut status terisolir/belum bayar padahal pada DATA PELANGGAN sudah LUNAS: jelaskan singkat bahwa pelanggan sudah membayar sesuai rincian di Keluhan dan minta CS membantu "Buatkan Tiket FDB", lalu set is_closing: false, ticket_number: null.
      2) Jika CS menanyakan nomor kontak alternatif atau mengonfirmasi data ("Apakah sudah sesuai?"): jawab sesuai data (${contactInfo} / sudah sesuai) dan minta dibantu proses Fix Billing / Buatkan Tiket FDB, lalu set is_closing: false, ticket_number: null.
-     3) Jika CS menginformasikan periode penggunaan sudah disesuaikan dan layanan sudah aktif kembali, atau bertanya "Apakah ada hal lain yang dapat kami bantu?": ucapkan terima kasih penutup dengan ramah dan akhiri "${timeContext.greeting}!" (JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"), WAJIB set is_closing: true, dan ticket_number: "Fix Billing Selesai / Layanan Aktif".
+     3) Jika CS menginformasikan periode penggunaan/tagihan sudah disesuaikan, sudah sesuai (bukan bertanya "apakah sudah sesuai?"), layanan sudah aktif kembali, atau bertanya "Apakah ada hal lain yang dapat kami bantu?": ucapkan terima kasih penutup dengan ramah dan akhiri "${timeContext.greeting}!" (JANGAN meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"), WAJIB set is_closing: true, dan ticket_number: "Periode Tagihan Sudah Sesuai" (atau "Fix Billing Selesai / Layanan Aktif").
      4) Jika CS menolak atau menjelaskan alasan spesifik mengapa tidak bisa diproses/dibuatkan tiket FDB (misal layanan downgrade/tagihan baru memang wajib bayar atau "tidak dapat kami tindaklanjuti"): JANGAN MEMAKSA meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"! Terima penjelasan CS dengan sopan, sampaikan akan diinfokan ke pelanggan, akhiri "${timeContext.greeting}!", WAJIB set is_closing: true, dan ticket_number: "Tidak Dapat Ditindaklanjuti CS".
      5) Jika CS memberikan nomor tiket resmi baru (kode 8 karakter seperti RPH...): set is_closing: true dan ticket_number: "[KODE_TIKET]".`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
