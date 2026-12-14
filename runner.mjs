@@ -669,15 +669,15 @@ function detectTicketCategory(complaint) {
 }
 
 // Otak AI: Menjawab Pertanyaan CS ICONNET Sesuai Data Tiket & Deteksi Penutupan Percakapan
-async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '') {
+async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '', fullConversationText = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
   const statusIndikatorText = isLoss ? 'lampu indikator merah (LOS)' : 'tidak ada indikator merah';
   const timeContext = getWitaTimeContext();
 
-  // Ekstrak nama CS jika ada di pesan masuk (contoh: "dengan Nia yang akan membantu")
+  // Ekstrak nama CS jika ada di riwayat pesan masuk (contoh: "dengan Nia yang akan membantu")
   let csName = '';
-  const csMatch = (incomingMessage || '').match(/dengan\s+([A-Za-z]+)\s+yang\s+(?:akan\s+)?membantu/i);
+  const csMatch = (fullConversationText || incomingMessage || '').match(/dengan\s+([A-Za-z]+)\s+yang\s+(?:akan\s+)?membantu/i);
   if (csMatch && csMatch[1]) {
     csName = csMatch[1].trim();
   }
@@ -806,6 +806,22 @@ KELUARAN HANYA JSON VALID:
     };
   }
 
+  const rawIncomingLines = String(incomingMessage || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const normalizedLatest = latestOnly.replace(/\s+/g, ' ').trim();
+  const priorLines = rawIncomingLines.filter((line) => {
+    const normLine = line.replace(/\s+/g, ' ').trim();
+    return normLine && normLine !== normalizedLatest;
+  });
+  const priorContextBlock = priorLines.slice(-2).join('\n');
+  const structuredIncomingPrompt = `${
+    priorContextBlock
+      ? `Pesan CS sebelumnya (HANYA referensi konteks — JANGAN jawab ulang pertanyaan lama yang sudah terlewat/diterima CS):\n"""\n${priorContextBlock}\n"""\n\n`
+      : ''
+  }PESAN CS TERBARU (FOKUS UTAMA — JAWAB PESAN INI SAJA):\n"""\n${latestOnly || incomingMessage.trim()}\n"""`;
+
   try {
     const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
       method: 'POST',
@@ -821,8 +837,8 @@ KELUARAN HANYA JSON VALID:
             role: 'user',
             content:
               ticketCategory === 'gangguan'
-                ? `Pesan/pertanyaan dari CS ICONNET:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Balas langsung to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak terdaftar (${contactInfo}), dan foto modem (${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
-                : `Pesan/pertanyaan dari CS ICONNET:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Balas singkat dan on-point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} (${contactInfo}). DILARANG menyebut "pelanggan saya", "nomor saya", "kontak saya", "tagihan saya", "status saya", atau lampu indikator/foto modem kecuali CS memintanya. Gunakan kalimat netral ("pembayaran sudah dilakukan", "kontak terdaftar di ...", "akan diinfokan ke pelanggan"). Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. Kembalikan format JSON saja.`,
+                ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala: ${statusIndikatorText}, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
+                : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan on-point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} (${contactInfo}). Abaikan pertanyaan lama di konteks sebelumnya (misal permintaan nomor telepon jika CS sudah berterima kasih/melanjutkan topik lain). DILARANG menyebut "pelanggan saya", "nomor saya", "kontak saya", "tagihan saya", "status saya", atau lampu indikator/foto modem kecuali CS memintanya di pesan terbaru. Gunakan kalimat netral ("pembayaran sudah dilakukan", "kontak terdaftar di ...", "akan diinfokan ke pelanggan"). Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. Kembalikan format JSON saja.`,
           },
         ],
         temperature: 0.1,
@@ -1991,7 +2007,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
       openingMsgIndex = minIdx;
       startIndex = minIdx;
     } else {
-      return { csBubbles: [], openingMsgIndex: -1, hasOutAfterLastCs: false };
+      return { csBubbles: [], unansweredCsBubbles: [], openingMsgIndex: -1, hasOutAfterLastCs: false };
     }
   } else if (
     openingMsgIndex === 0 &&
@@ -2001,6 +2017,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
   }
 
   const csBubbles = [];
+  let unansweredCsBubbles = [];
   let hasOutAfterLastCs = false;
 
   for (let i = startIndex; i < messages.length; i++) {
@@ -2053,6 +2070,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 
     if (item.direction === 'out') {
       hasOutAfterLastCs = true;
+      unansweredCsBubbles = [];
       if (options.syncManualOut !== false && !outBodies.has(normM)) {
         console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
         const { error: manualOutErr } = await db.from('ticket_messages').insert({
@@ -2143,13 +2161,14 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 
     if (csBubbles.length === 0 || csBubbles[csBubbles.length - 1] !== m) {
       csBubbles.push(m);
+      unansweredCsBubbles.push(m);
       hasOutAfterLastCs = false;
     } else if (csBubbles.length > 0 && csBubbles[csBubbles.length - 1] === m) {
       hasOutAfterLastCs = false;
     }
   }
 
-  return { csBubbles, openingMsgIndex, hasOutAfterLastCs };
+  return { csBubbles, unansweredCsBubbles, openingMsgIndex, hasOutAfterLastCs };
 }
 
 async function syncIncomingCsBubblesToDb(ticketId, csBubbles) {
@@ -2531,7 +2550,7 @@ async function syncActiveChat(activeTicket) {
     const messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
 
-    const { csBubbles, hasOutAfterLastCs } = await extractTicketCsBubbles(messages, activeTicket, {
+    const { csBubbles, unansweredCsBubbles, hasOutAfterLastCs } = await extractTicketCsBubbles(messages, activeTicket, {
       syncManualOut: true,
       requireOpeningIndex: true,
     });
@@ -2825,8 +2844,11 @@ async function syncActiveChat(activeTicket) {
     }
 
     // 4. BALASAN AI / ESCALATION UNTUK PERTANYAAN CS (JIKA CHAT BELUM BERAKHIR)
-    const recentCsBubbles = csBubbles.slice(-4);
-    const lastCsMessage = recentCsBubbles.join('\n');
+    const activeCsBubbles =
+      unansweredCsBubbles && unansweredCsBubbles.length > 0
+        ? unansweredCsBubbles
+        : csBubbles.slice(-2);
+    const lastCsMessage = activeCsBubbles.join('\n');
 
     // Jika pesan CS TERBARU adalah pesan antrean otomatis ("seluruh agent sedang melayani..."),
     // tunggu sesuai waktu pengaturan AI (default 2 menit); jika belum ada chat lanjutan, kirim konfirmasi menunggu.
@@ -2869,7 +2891,7 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n💬 [PESAN CS MASUK] "${lastCsMessage.slice(0, 90)}..."`);
       console.log(`🤖 [AI MEMPROSES JAWABAN] Memanggil Nemotron AI...`);
 
-      const aiReply = await generateAIReply(activeTicket, lastCsMessage, latestCsBubble);
+      const aiReply = await generateAIReply(activeTicket, lastCsMessage, latestCsBubble, combinedCsText);
 
       if (aiReply && aiReply.text) {
         console.log(`   Draf Balasan AI: "${aiReply.text}"`);
