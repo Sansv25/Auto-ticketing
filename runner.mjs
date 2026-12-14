@@ -686,11 +686,8 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     latestLower.includes('menyetujui perubahan') ||
     latestLower.includes('setuju dengan perubahan');
 
-  if (isDataConfirmationPrompt) {
-    const confirmText =
-      ticketCategory === 'fix_billing'
-        ? `Baik ${csSalutation}, sudah sesuai. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`
-        : `Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih.`;
+  if (isDataConfirmationPrompt && ticketCategory !== 'fix_billing') {
+    const confirmText = `Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih.`;
     return {
       action: 'reply',
       text: confirmText,
@@ -702,63 +699,6 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
   const contactInfo = ticket.alt_phone
     ? `nomor alternatif di ${ticket.alt_phone} dan nomor WhatsApp di ${ticket.phone || '-'}`
     : `nomor WhatsApp/telepon di ${ticket.phone || '-'}`;
-
-  if (ticketCategory === 'fix_billing') {
-    const existingOutcome = extractTicketOutcome(latestOnly, 'fix_billing') || extractTicketOutcome(incomingMessage, 'fix_billing');
-    if (existingOutcome?.type === 'data_updated') {
-      return {
-        action: 'reply',
-        text: `Baik ${csSalutation}, sudah cukup dan terima kasih banyak atas bantuannya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`,
-        is_closing: true,
-        ticket_number: existingOutcome.value,
-      };
-    }
-    if (existingOutcome?.type === 'rejected') {
-      return {
-        action: 'reply',
-        text: `Baik ${csSalutation}, terima kasih banyak atas penjelasan dan konfirmasinya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`,
-        is_closing: true,
-        ticket_number: existingOutcome.value,
-      };
-    }
-
-    if (!existingOutcome || existingOutcome.type !== 'ticket') {
-      const asksAltPhone =
-        /(?:nomor|no\.?)\s*(?:telepon|telp|hp|wa|kontak)?\s*alternatif|alternatif\s*yang\s*dapat\s*kami\s*hubungi/i.test(
-          latestOnly
-        );
-      if (asksAltPhone) {
-        return {
-          action: 'reply',
-          text: `Baik ${csSalutation}, untuk ${contactInfo}. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`,
-          is_closing: false,
-          ticket_number: null,
-        };
-      }
-
-      const asksSpecificMissingData =
-        /\b(?:mohon|dibantu|harap|silakan|tolong)\s+(?:untuk\s+|bantu\s+|dibantu\s+)?(?:informasikan|kirimkan|lampirkan)\s+(?:bukti|foto|nomor|no\.?|id|email|tanggal|invoice|nominal|kendala)/i.test(
-          latestLower
-        );
-      const isSpecificBillingReason =
-        /(?:downgrade|layanan\s+baru|tagihan\s+baru|wajib\s+dilakukan\s+pembayaran|apakah\s+ada\s+(?:hal|informasi)?\s*lain\s+yang\s+(?:dapat|bisa)\s+kami\s+bantu)/i.test(
-          latestLower
-        );
-
-      if (!asksSpecificMissingData && !isSpecificBillingReason && (ticket.ai_turns || 0) < 2) {
-        const fdbText =
-          (ticket.ai_turns || 0) > 0
-            ? `Baik ${csSalutation}, mohon tetap dibantu Buatkan Tiket FDB ya Kak agar billing pelanggan dapat disinkronkan. Terima kasih.`
-            : `Baik ${csSalutation}, pelanggan sudah melakukan pembayaran sesuai data di atas. Mohon bantuannya untuk Buatkan Tiket FDB ya Kak. Terima kasih.`;
-        return {
-          action: 'reply',
-          text: fdbText,
-          is_closing: false,
-          ticket_number: null,
-        };
-      }
-    }
-  }
 
   // Cek apakah tiket memiliki foto lampiran di database Neon
   let hasImages = false;
@@ -774,12 +714,16 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     ? 'foto lampu indikator modem dan nomor SN di bagian belakang sudah kami kirimkan di atas ya Kak'
     : 'untuk foto saat ini belum dapat kami lampirkan';
 
+  const cleanComplaintForReply = (ticket.complaint || '')
+    .replace(/\[KATEGORI:[^\]]+\]\s*/gi, '')
+    .trim();
+
   const defaultSafeReply =
     ticketCategory === 'ubah_data'
-      ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${ticket.complaint || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
+      ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${cleanComplaintForReply || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
       : ticketCategory === 'fix_billing'
-      ? `Baik ${csSalutation}, mohon bantuannya untuk Buatkan Tiket FDB agar billing pelanggan sesuai rincian (${ticket.complaint || 'fix billing'}) dapat disinkronkan. Untuk ${contactInfo}. Terima kasih.`
-      : `Baik ${csSalutation}, kendala ${ticket.complaint || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
+      ? `Baik ${csSalutation}, mohon bantuannya untuk proses Fix Billing / Buatkan Tiket FDB sesuai rincian pembayaran pelanggan. Untuk ${contactInfo}. Terima kasih.`
+      : `Baik ${csSalutation}, kendala ${cleanComplaintForReply || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
 
   const categoryGuidance =
     ticketCategory === 'ubah_data'
@@ -787,8 +731,12 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
    - Jika CS melakukan konfirmasi ulang data lalu bertanya "Apakah sudah sesuai?" atau "Menyetujui perubahan?", jawab tegas: "Baik ${csSalutation}, sudah sesuai. Silakan dibantu proses perubahannya ya Kak. Terima kasih." dengan is_closing: false (jangan tutup sesi dulu sebelum CS selesai memproses perubahan).`
       : ticketCategory === 'fix_billing'
       ? `   - KATEGORI TIKET: FIX BILLING / PEMBAYARAN (bukan gangguan fisik modem). Jangan mengarang tentang restart modem atau lampu LOS merah.
-   - Jika CS hanya menyapa atau menyampaikan ketentuan umum siklus tagihan TANPA alasan penolakan spesifik, minta dengan sopan "Buatkan Tiket FDB" (is_closing: false, ticket_number: null).
-   - PENTING: Jika CS sudah menjelaskan alasan spesifik mengapa tidak bisa diproses (misal: layanan downgrade/tagihan baru wajib bayar atau "tidak dapat kami tindaklanjuti"), DILARANG MEMAKSA Buatkan Tiket FDB lagi! Ucapkan terima kasih atas penjelasannya dengan sopan.`
+   - Baca pesan CS dengan cermat dan sesuaikan jawaban secara alami:
+     1) Jika CS hanya menyapa, menjelaskan ketentuan umum siklus tagihan (tanggal 25/akhir bulan/tanggal 6), atau menyebut status terisolir/belum bayar padahal pada DATA PELANGGAN sudah LUNAS: jelaskan singkat bahwa pelanggan sudah membayar sesuai rincian di Keluhan dan minta CS membantu "Buatkan Tiket FDB", lalu set is_closing: false, ticket_number: null.
+     2) Jika CS menanyakan nomor kontak alternatif atau mengonfirmasi data ("Apakah sudah sesuai?"): jawab sesuai data (${contactInfo} / sudah sesuai) dan minta dibantu proses Fix Billing / Buatkan Tiket FDB, lalu set is_closing: false, ticket_number: null.
+     3) Jika CS menginformasikan periode penggunaan sudah disesuaikan dan layanan sudah aktif kembali, atau bertanya "Apakah ada hal lain yang dapat kami bantu?": ucapkan terima kasih penutup dengan ramah dan akhiri "${timeContext.greeting}!" (JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"), WAJIB set is_closing: true, dan ticket_number: "Fix Billing Selesai / Layanan Aktif".
+     4) Jika CS menolak atau menjelaskan alasan spesifik mengapa tidak bisa diproses/dibuatkan tiket FDB (misal layanan downgrade/tagihan baru memang wajib bayar atau "tidak dapat kami tindaklanjuti"): JANGAN MEMAKSA meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"! Terima penjelasan CS dengan sopan, sampaikan akan diinfokan ke pelanggan, akhiri "${timeContext.greeting}!", WAJIB set is_closing: true, dan ticket_number: "Tidak Dapat Ditindaklanjuti CS".
+     5) Jika CS memberikan nomor tiket resmi baru (kode 8 karakter seperti RPH...): set is_closing: true dan ticket_number: "[KODE_TIKET]".`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
    - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
    - Kondisi modem: Jawab "${statusIndikatorText}".
@@ -807,14 +755,14 @@ ATURAN PALING KRUSIAL:
 3. TUGASMU ADALAH MEMBERIKAN DATA PELANGGAN:
    - Pertanyaan nomor kontak alternatif: ${ticket.alt_phone ? `Jawab "ada nomor alternatif di ${ticket.alt_phone} dan nomor utama di ${ticket.phone}"` : `Jawab "tidak ada nomor alternatif, hanya ada nomor utama terdaftar di ${ticket.phone || '-'}"`}.
 ${categoryGuidance}
-   - Selalu akhiri dengan: "Mohon bantuannya untuk diproses lebih lanjut ya Kak. Terima kasih."
+   - Jika percakapan BELUM selesai (is_closing: false), akhiri dengan meminta bantuan diproses lebih lanjut ya Kak. Terima kasih.
 
 4. PENUTUPAN TIKET:
    - Jika CS SUDAH MEMBERIKAN NOMOR TIKET RESMI (misal 8 karakter seperti "R2J9KM3E" atau "IN..."):
      Set is_closing: true, ticket_number: "[KODE_TIKET]", dan jawab: "Baik ${csSalutation}, terima kasih banyak atas bantuannya. ${timeContext.greeting}!"
-   - Jika CS menginfokan gangguan massal / terisolir / perbaikan sistem / perubahan sudah diproses:
+   - Jika CS menginfokan gangguan massal / terisolir / perbaikan sistem / perubahan sudah diproses / Fix Billing selesai atau ditolak:
      Set is_closing: true, ticket_number: "[Keterangan]", dan beri ucapan terima kasih penutup.
-   - JIKA BELUM ADA NOMOR TIKET: DILARANG set is_closing: true dan DILARANG mengirim salam penutup!
+   - Jika belum ada nomor tiket DAN belum ada penyelesaian/penolakan akhir dari CS: DILARANG set is_closing: true!
 
 DATA PELANGGAN KITA:
 - Nama: ${ticket.name}
@@ -863,7 +811,7 @@ KELUARAN HANYA JSON VALID:
             content:
               ticketCategory === 'gangguan'
                 ? `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak (${contactInfo}), dan foto modem (${photoInfo}). JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`
-                : `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}") sesuai kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} dan kontak (${contactInfo}). JANGAN menyebut lampu indikator/foto modem kecuali CS memintanya, JANGAN mengakhiri chat jika CS masih memproses atau bertanya, JANGAN menyapa dengan nama akun pelapor sendiri, dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`,
+                : `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}") sesuai kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} dan kontak (${contactInfo}). JANGAN menyebut lampu indikator/foto modem kecuali CS memintanya. Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup percakapan dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`,
           },
         ],
         temperature: 0.1,
@@ -940,16 +888,40 @@ KELUARAN HANYA JSON VALID:
 
     // 4. Penjagaan ketat closing & ticket_number agar AI tidak pernah menutup sesi secara prematur
     const verifiedOutcome = extractTicketOutcome(incomingMessage, ticketCategory);
+    const latestAskingFollowUp = isCsAskingFollowUp(latestOnly);
+    const aiFixBillingOutcome =
+      ticketCategory === 'fix_billing' &&
+      parsed.is_closing === true &&
+      !latestAskingFollowUp &&
+      parsed.ticket_number &&
+      String(parsed.ticket_number).trim().toLowerCase() !== 'null'
+        ? String(parsed.ticket_number).trim().slice(0, 80)
+        : null;
+
+    if (
+      ticketCategory === 'fix_billing' &&
+      !latestAskingFollowUp &&
+      (verifiedOutcome?.type === 'data_updated' || verifiedOutcome?.type === 'rejected')
+    ) {
+      parsed.is_closing = true;
+      parsed.ticket_number = verifiedOutcome.value;
+      if (parsed.text === defaultSafeReply) {
+        parsed.text =
+          verifiedOutcome.type === 'rejected'
+            ? `Baik ${csSalutation}, terima kasih banyak atas penjelasan dan konfirmasinya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`
+            : `Baik ${csSalutation}, sudah cukup dan terima kasih banyak atas bantuannya. Akan kami informasikan ke pelanggan. ${timeContext.greeting}!`;
+      }
+    }
+
     if (parsed.ticket_number && !isOfficialTicketCode(parsed.ticket_number)) {
-      parsed.ticket_number = verifiedOutcome ? verifiedOutcome.value : null;
+      parsed.ticket_number = verifiedOutcome ? verifiedOutcome.value : aiFixBillingOutcome;
     }
     if (!parsed.ticket_number && verifiedOutcome) {
       parsed.ticket_number = verifiedOutcome.value;
     }
-    const latestAskingFollowUp = isCsAskingFollowUp(latestOnly);
     const hasOfficialCode = isOfficialTicketCode(parsed.ticket_number) || verifiedOutcome?.type === 'ticket';
     if (
-      (!parsed.ticket_number && !verifiedOutcome) ||
+      (!parsed.ticket_number && !verifiedOutcome && !aiFixBillingOutcome) ||
       (latestAskingFollowUp && !hasOfficialCode)
     ) {
       parsed.is_closing = false;
@@ -2666,6 +2638,7 @@ async function syncActiveChat(activeTicket) {
     const latestCsAskingQuestion = isCsAskingFollowUp(latestCsBubble);
     const csExplicitlyEnded = hasCsGoodbyePhrase(combinedCsText, false);
     const isSpecialResolution =
+      ticketCategory !== 'fix_billing' &&
       directOutcome &&
       (directOutcome.type === 'billing' ||
         directOutcome.type === 'mass_outage' ||
@@ -2968,9 +2941,14 @@ async function syncActiveChat(activeTicket) {
 
           // Cek apakah percakapan mencapai akhir sesi (closing / nomor tiket keluar / kesimpulan hasil)
           const fallbackOutcome = extractTicketOutcome(lastCsMessage, ticketCategory);
+          const aiProvidedFixBillingOutcome =
+            ticketCategory === 'fix_billing' &&
+            aiReply.is_closing &&
+            aiReply.ticket_number &&
+            String(aiReply.ticket_number).trim().toLowerCase() !== 'null';
           const verifiedAiTicket =
             aiReply.ticket_number &&
-            (isOfficialTicketCode(aiReply.ticket_number) || fallbackOutcome)
+            (isOfficialTicketCode(aiReply.ticket_number) || fallbackOutcome || aiProvidedFixBillingOutcome)
               ? aiReply.ticket_number
               : null;
           const detectedOutcome = verifiedAiTicket || (fallbackOutcome ? fallbackOutcome.value : null);
