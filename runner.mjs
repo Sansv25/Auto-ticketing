@@ -849,6 +849,8 @@ KELUARAN HANYA JSON VALID:
         lower.includes('mohon bantuannya untuk mengirimkan lampiran') ||
         lower.includes('mohon bantuannya untuk kirimkan lampiran') ||
         lower.includes('ada lagi yang dapat kami bantu') ||
+        lower.includes('hal lain yang dapat kami bantu') ||
+        lower.includes('ada informasi lain') ||
         lower.includes('kami masih menunggu jawaban') ||
         lower.includes('menunggu jawaban kakak') ||
         lower.includes('saat ini kami masih') ||
@@ -864,7 +866,14 @@ KELUARAN HANYA JSON VALID:
 
       if (isParrotPhrase || isVerbatimEcho) {
         logEvent('⚠️ [AI SANITIZER] Terdeteksi LLM menjiplak kalimat CS! Mengganti ke jawaban aman terstruktur.');
-        parsed.text = defaultSafeReply;
+        const outcomePre = extractTicketOutcome(incomingMessage, ticketCategory);
+        const isClosingPre =
+          parsed.is_closing ||
+          (ticketCategory === 'fix_billing' &&
+            (outcomePre?.type === 'data_updated' || outcomePre?.type === 'rejected'));
+        parsed.text = isClosingPre
+          ? `Baik ${csSalutation}, sudah cukup dan terima kasih banyak atas bantuannya. ${timeContext.greeting}!`
+          : defaultSafeReply;
       }
 
       // 2. Bersihkan jika LLM menyapa nama akun pelapor kita sendiri atau nama pelanggan
