@@ -2078,6 +2078,9 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
 
     try {
       await scrollChatToBottom(page);
+      if (ticketObj) {
+        await sendPendingOutboundMessages(page, ticketObj);
+      }
       const rawMsgs = await scrapeRawThreadMessages(page);
 
       // 0. Sinkronkan SELURUH pesan CS dari tiket ini ke database (agar tidak ada chat CS yang terlewat di Web!)
