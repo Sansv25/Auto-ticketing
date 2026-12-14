@@ -742,18 +742,20 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
    - Kondisi modem: Jawab "${statusIndikatorText}".
    - Apakah sudah restart modem: Jawab "sudah dicoba matikan dan restart modem selama beberapa menit namun kendala tetap sama".`;
 
-  const prompt = `Kamu adalah PELAPOR / KONSUMEN (Pelanggan) yang sedang chat ke Customer Service (CS) ICONNET untuk meminta bantuan pelanggan kita "${ticket.name}".
+  const prompt = `Kamu sedang chat ke Customer Service (CS) ICONNET untuk melaporkan/menindaklanjuti kendala layanan pelanggan atas nama "${ticket.name}".
 
 ATURAN PALING KRUSIAL:
-1. KAMU ADALAH PELANGGAN / PELAPOR, BUKAN CS ICONNET!
-   - DILARANG KERAS mengucapkan "terima kasih telah menjadi pelanggan setia ICONNET"!
-   - DILARANG KERAS meminta maaf atas kendala ("kami mohon maaf atas ketidaknyamanan")!
-   - DILARANG menyapa dengan nama akun IG pelapor kita sendiri (${myIgUsername ? `"Kak ${myIgUsername}", ` : ''}"Kak Artha", "Kak Semadi", dsb)!
-   - DILARANG mengulang atau menjiplak template salam pembuka CS!
+1. GAYA BAHASA ON POINT, SINGKAT, & TIDAK AMBIGU:
+   - Jawab langsung ke inti (to the point, 1-2 kalimat), sopan dan jelas.
+   - DILARANG KERAS mengklaim data/nomor sebagai milik pribadi atau menyebut "pelanggan saya", "nomor saya", "nomor kontak saya", "tagihan saya", "pembayaran saya", "status saya", atau "saya sudah membayar"!
+   - Gunakan sudut pandang netral/pelaporan: contoh "untuk nomor kontak terdaftar ...", "pembayaran sudah dilakukan ...", "status pembayaran sudah LUNAS", "akan diinfokan ke pelanggan".
+   - DILARANG KERAS mengucapkan "terima kasih telah menjadi pelanggan setia ICONNET" atau meminta maaf atas kendala ("kami mohon maaf atas ketidaknyamanan").
+   - DILARANG menyapa dengan nama akun IG pelapor kita sendiri (${myIgUsername ? `"Kak ${myIgUsername}", ` : ''}"Kak Artha", "Kak Semadi", dsb).
+   - DILARANG mengulang atau menjiplak template salam pembuka CS.
 2. LAWAN BICARAMU ADALAH CS ICONNET:
    - Sapa CS dengan: "${csSalutation}".
-3. TUGASMU ADALAH MEMBERIKAN DATA PELANGGAN:
-   - Pertanyaan nomor kontak alternatif: ${ticket.alt_phone ? `Jawab "ada nomor alternatif di ${ticket.alt_phone} dan nomor utama di ${ticket.phone}"` : `Jawab "tidak ada nomor alternatif, hanya ada nomor utama terdaftar di ${ticket.phone || '-'}"`}.
+3. TUGASMU ADALAH MEMBERIKAN DATA PELANGGAN SECARA ON POINT:
+   - Pertanyaan nomor kontak alternatif: ${ticket.alt_phone ? `Jawab singkat: "Untuk kontak terdaftar di nomor alternatif ${ticket.alt_phone} dan nomor utama ${ticket.phone}."` : `Jawab singkat: "Tidak ada nomor alternatif, hanya nomor utama terdaftar di ${ticket.phone || '-'}."`}.
 ${categoryGuidance}
    - Jika percakapan BELUM selesai (is_closing: false), akhiri dengan meminta bantuan diproses lebih lanjut ya Kak. Terima kasih.
 
@@ -810,8 +812,8 @@ KELUARAN HANYA JSON VALID:
             role: 'user',
             content:
               ticketCategory === 'gangguan'
-                ? `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak (${contactInfo}), dan foto modem (${photoInfo}). JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`
-                : `Pesan/pertanyaan dari CS ICONNET kepada kita:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Jawab pertanyaan CS di atas sebagai KONSUMEN / PELANGGAN ${ticket.name} (sapa CS dengan "${csSalutation}") sesuai kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} dan kontak (${contactInfo}). JANGAN menyebut lampu indikator/foto modem kecuali CS memintanya. Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup percakapan dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. JANGAN menyapa dengan nama akun pelapor sendiri dan JANGAN menjiplak salam/kata CS. Kembalikan format JSON saja.`,
+                ? `Pesan/pertanyaan dari CS ICONNET:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Balas langsung to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Berikan jawaban data kendala (${statusIndikatorText}), kontak terdaftar (${contactInfo}), dan foto modem (${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
+                : `Pesan/pertanyaan dari CS ICONNET:\n"""\n${incomingMessage.trim()}\n"""\n\nTugasmu: Balas singkat dan on-point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'} (${contactInfo}). DILARANG menyebut "pelanggan saya", "nomor saya", "kontak saya", "tagihan saya", "status saya", atau lampu indikator/foto modem kecuali CS memintanya. Gunakan kalimat netral ("pembayaran sudah dilakukan", "kontak terdaftar di ...", "akan diinfokan ke pelanggan"). Jika CS sudah menyelesaikan penyesuaian (layanan aktif kembali) atau menolak dengan alasan jelas, tutup dengan ramah (is_closing: true) tanpa memaksa lagi; jika masih proses/menjelaskan aturan umum, set is_closing: false. Kembalikan format JSON saja.`,
           },
         ],
         temperature: 0.1,
@@ -889,8 +891,17 @@ KELUARAN HANYA JSON VALID:
         parsed.text = parsed.text.replace(nameRegex, csSalutation).trim();
       }
 
-      // 3. Rapikan spasi dan sapaan berulang ("Kak Kak")
-      parsed.text = parsed.text.replace(/\bKak\s+Kak\b/gi, 'Kak').replace(/\s{2,}/g, ' ').trim();
+      // 3. Hindari klaim ambigu ("pelanggan saya", "nomor saya") dan rapikan spasi berulang
+      parsed.text = parsed.text
+        .replace(/\bpelanggan\s+saya\b/gi, 'pelanggan')
+        .replace(/\b(?:nomor\s+kontak|kontak)\s+saya\b/gi, 'nomor kontak terdaftar')
+        .replace(/\bnomor\s+(?:telepon|telp|hp|wa|alternatif)?\s*saya\b/gi, 'nomor terdaftar')
+        .replace(/\bsaya\s+(?:sudah|telah)\s+membayar\b/gi, 'pembayaran sudah dilakukan')
+        .replace(/\bdata\s+pembayaran\s+saya\b/gi, 'data pembayaran terdaftar')
+        .replace(/\b(tagihan|pembayaran|status|layanan|internet)\s+saya\b/gi, '$1 pelanggan')
+        .replace(/\bKak\s+Kak\b/gi, 'Kak')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
     } else {
       parsed.text = defaultSafeReply;
     }
