@@ -1180,6 +1180,101 @@ async function scrollChatToBottom(page) {
   } catch { }
 }
 
+async function scrollChatUpStep(page, stepPx = 550) {
+  try {
+    const moved = await page.evaluate((px) => {
+      const mainEl = document.querySelector('div[role="main"]') || document.body;
+      const candidates = [
+        mainEl.querySelector('div[role="grid"]'),
+        ...Array.from(mainEl.querySelectorAll('div')).filter((d) => {
+          if (d.closest('nav, aside, [role="navigation"], [role="complementary"]')) return false;
+          if (d.scrollHeight <= d.clientHeight + 2 || d.clientHeight < 150) return false;
+          const ov = window.getComputedStyle(d).overflowY;
+          return ov === 'auto' || ov === 'scroll' || d.getAttribute('role') === 'grid';
+        }),
+      ];
+
+      let scrolled = false;
+      const seen = new Set();
+      for (const c of candidates) {
+        if (!c || seen.has(c)) continue;
+        seen.add(c);
+        if (c.scrollTop > 4) {
+          c.scrollTop = Math.max(0, c.scrollTop - px);
+          scrolled = true;
+        }
+      }
+      return scrolled;
+    }, stepPx);
+    if (moved) {
+      await new Promise((r) => setTimeout(r, 280));
+    }
+    return moved;
+  } catch {
+    return false;
+  }
+}
+
+function hasOpeningInMessages(messages, activeTicket) {
+  if (!messages || !activeTicket?.customer_id) return false;
+  return messages.some((item) => {
+    const text = item?.text || '';
+    return (
+      item?.direction === 'out' &&
+      text.includes(activeTicket.customer_id) &&
+      (text.includes('ID Pelanggan') ||
+        text.includes('Nama Pelanggan') ||
+        text.includes('Keluhan:') ||
+        text.includes('izin melaporkan'))
+    );
+  });
+}
+
+function mergeThreadSnapshots(olderMsgs, newerMsgs) {
+  if (!olderMsgs || olderMsgs.length === 0) return newerMsgs || [];
+  if (!newerMsgs || newerMsgs.length === 0) return olderMsgs;
+
+  const keyOf = (m) => `${m.direction}::${(m.text || '').replace(/\s+/g, ' ').trim()}`;
+  const newerKeys = newerMsgs.map(keyOf);
+
+  // Cari anchor overlap terdalam dari bagian akhir olderMsgs yang cocok di bagian awal newerMsgs
+  for (let i = olderMsgs.length - 1; i >= 0; i--) {
+    const k = keyOf(olderMsgs[i]);
+    if (!k) continue;
+    const matchInNewer = newerKeys.indexOf(k);
+    if (matchInNewer !== -1) {
+      return [...olderMsgs.slice(0, i), ...newerMsgs.slice(matchInNewer)];
+    }
+  }
+
+  return [...olderMsgs, ...newerMsgs];
+}
+
+async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessages, maxSteps = 4) {
+  let combined = Array.isArray(initialMessages) ? initialMessages : [];
+  if (!activeTicket?.customer_id || hasOpeningInMessages(combined, activeTicket)) {
+    return combined;
+  }
+
+  try {
+    for (let step = 0; step < maxSteps; step++) {
+      const moved = await scrollChatUpStep(page, 550);
+      if (!moved) break;
+      const snap = await scrapeRawThreadMessages(page);
+      if (snap && snap.length > 0) {
+        combined = mergeThreadSnapshots(snap, combined);
+        if (hasOpeningInMessages(combined, activeTicket)) {
+          break;
+        }
+      }
+    }
+  } finally {
+    await scrollChatToBottom(page);
+  }
+
+  return combined;
+}
+
 async function getDirectThreadPage() {
   if (persistentBrowser && persistentPage) {
     try {
@@ -2012,11 +2107,32 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
           (a.direction === 'in' && a.norm.length >= 30 && !isGenericBoilerplate(a.norm))
       );
 
-    const isKnownMatch = (msgItem) => {
+    const isClosingBoilerplate = (norm) =>
+      norm.includes('chat akan kami akhiri') ||
+      norm.includes('chat kami akan akhiri') ||
+      norm.includes('sudah cukup dan tidak ada lagi') ||
+      norm.includes('sudah tidak ada kak') ||
+      norm.includes('memberikan rating atas pelayanan') ||
+      norm.includes('omnichannel satisfaction') ||
+      ((norm.includes('terima kasih telah menghubungi') ||
+        norm.includes('terima kasih telah mengubungi')) &&
+        (norm.includes('selamat pagi') ||
+          norm.includes('selamat siang') ||
+          norm.includes('selamat sore') ||
+          norm.includes('selamat malam')));
+
+    const secondaryAnchors = (ticketDbMsgs || [])
+      .map((m) => ({
+        direction: m.direction,
+        norm: (m.body || '').replace(/\s+/g, ' ').trim().toLowerCase(),
+      }))
+      .filter((a) => a.norm.length >= 25 && !isClosingBoilerplate(a.norm));
+
+    const findMatchInList = (msgItem, anchorList) => {
       const msgNorm = (msgItem.text || '').replace(/\s+/g, ' ').trim().toLowerCase();
       if (msgNorm.length < 10) return null;
       return (
-        knownAnchors.find((a) => {
+        anchorList.find((a) => {
           if (a.direction !== msgItem.direction) return false;
           if (a.norm.length < 25 || msgNorm.length < 25) {
             return msgNorm === a.norm;
@@ -2034,7 +2150,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     let anchorStart = -1;
     let anchorMsgIdx = -1;
     for (let i = minIdx; i < messages.length; i++) {
-      const m = isKnownMatch(messages[i]);
+      const m = findMatchInList(messages[i], knownAnchors);
       if (m) {
         anchorMsgIdx = i;
         anchorStart = m.direction === 'out' ? i + 1 : i;
@@ -2052,6 +2168,30 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
         if ((messages[i].text || '').includes(activeTicket.customer_id)) {
           custMsgIdx = i;
           custStart = messages[i].direction === 'out' ? i + 1 : i;
+          break;
+        }
+      }
+    }
+
+    // Fallback sekunder (mis. tiket baru hanya punya salam CS seperti "ICONNET siap melayani sepenuh hati, dengan Lily..."
+    // dan pesan pembuka ter-unmount virtual scroller karena foto lampiran besar)
+    if (anchorStart === -1 && custStart === -1 && secondaryAnchors.length > 0) {
+      let secondaryFloor = minIdx;
+      for (let i = messages.length - 1; i >= minIdx; i--) {
+        const tLow = (messages[i].text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (
+          tLow.includes('omnichannel satisfaction') ||
+          tLow.includes('memberikan rating atas pelayanan')
+        ) {
+          secondaryFloor = i + 1;
+          break;
+        }
+      }
+      for (let i = secondaryFloor; i < messages.length; i++) {
+        const m = findMatchInList(messages[i], secondaryAnchors);
+        if (m) {
+          anchorMsgIdx = i;
+          anchorStart = m.direction === 'out' ? i + 1 : i;
           break;
         }
       }
@@ -2375,13 +2515,21 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
       if (ticketObj) {
         await sendPendingOutboundMessages(page, ticketObj);
       }
-      const rawMsgs = await scrapeRawThreadMessages(page);
+      let rawMsgs = await scrapeRawThreadMessages(page);
 
       // 0. Sinkronkan SELURUH pesan CS dari tiket ini ke database (agar tidak ada chat CS yang terlewat di Web!)
-      const { csBubbles: allTicketCsBubbles } = await extractTicketCsBubbles(rawMsgs, ticketObj, {
+      let { csBubbles: allTicketCsBubbles, openingMsgIndex: closeOpeningIdx } = await extractTicketCsBubbles(rawMsgs, ticketObj, {
         syncManualOut: true,
         requireOpeningIndex: true,
       });
+      if (closeOpeningIdx === -1 && ticketObj?.customer_id) {
+        rawMsgs = await scrapeThreadWithScrollRecovery(page, ticketObj, rawMsgs, 3);
+        const recovered = await extractTicketCsBubbles(rawMsgs, ticketObj, {
+          syncManualOut: true,
+          requireOpeningIndex: true,
+        });
+        allTicketCsBubbles = recovered.csBubbles;
+      }
       if (allTicketCsBubbles.length > 0) {
         await syncIncomingCsBubblesToDb(activeTicketId, allTicketCsBubbles);
       }
@@ -2615,13 +2763,21 @@ async function syncActiveChat(activeTicket) {
     // 0. Cek dan kirim balasan manual dari Web Dashboard jika ada yang berstatus pending
     await sendPendingOutboundMessages(page, activeTicket);
 
-    const messages = await scrapeRawThreadMessages(page);
+    let messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
 
-    const { csBubbles, unansweredCsBubbles, hasOutAfterLastCs } = await extractTicketCsBubbles(messages, activeTicket, {
+    let { csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex } = await extractTicketCsBubbles(messages, activeTicket, {
       syncManualOut: true,
       requireOpeningIndex: true,
     });
+
+    if (openingMsgIndex === -1 && activeTicket.customer_id) {
+      messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 4);
+      ({ csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex } = await extractTicketCsBubbles(messages, activeTicket, {
+        syncManualOut: true,
+        requireOpeningIndex: true,
+      }));
+    }
 
     if (csBubbles.length === 0) return;
 
