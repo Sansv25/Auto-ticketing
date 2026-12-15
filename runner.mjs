@@ -3858,6 +3858,7 @@ async function claimNextQueuedTicket() {
 
 // Pemeriksaan & Pemicu Otomatis Rekapan Absensi Harian (Backup Cloudflare Workers Cron)
 let lastRecapCheckTime = 0;
+const RECAP_TRIGGER_JITTER_MS = Math.floor(Math.random() * 45000);
 async function checkAndTriggerDailyAttendanceRecap() {
   if (Date.now() - lastRecapCheckTime < 60000) return; // Maksimal cek 1 menit sekali
   lastRecapCheckTime = Date.now();
@@ -3903,6 +3904,9 @@ async function checkAndTriggerDailyAttendanceRecap() {
     const currentMinutes = wita.getHours() * 60 + wita.getMinutes();
 
     if (currentMinutes < targetMinutes) return;
+    if (currentMinutes === targetMinutes && wita.getSeconds() * 1000 < RECAP_TRIGGER_JITTER_MS) {
+      return; // Jitter non-blocking agar multi-instance bot tidak memicu pada detik yang sama
+    }
 
     // Cek apakah hari ini tanggal merah
     const { data: holidayData } = await db
@@ -3929,7 +3933,9 @@ async function checkAndTriggerDailyAttendanceRecap() {
       ? result.results.find((r) => r.type === 'harian')
       : null;
 
-    if (res.ok && result?.success && (!harianResult || harianResult.success !== false)) {
+    if (res.ok && result?.success && harianResult?.alreadySent) {
+      logEvent(`[REKAP ABSEN] ℹ️ Rekap absen harian sudah diproses/terkirim oleh proses lain.`);
+    } else if (res.ok && result?.success && (!harianResult || harianResult.success !== false)) {
       logEvent(`[REKAP ABSEN] ✓ Rekap absen harian berhasil diproses otomatis oleh Bot Runner!`);
     } else {
       const errDetail =
