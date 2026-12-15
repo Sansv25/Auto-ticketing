@@ -726,7 +726,7 @@ function detectTicketCategory(complaint) {
   return 'gangguan';
 }
 
-const ticketIndicatorCache = new Map();
+const ticketVisionCache = new Map();
 
 async function loadTicketImageParts(ticketImages = []) {
   const parts = [];
@@ -784,56 +784,69 @@ async function callGeminiFlash({ systemPrompt, userPrompt, imageParts = [] }) {
   if (!geminiApiKey) {
     return { ok: false, error: 'GEMINI_API_KEY kosong' };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18000);
-  try {
-    const res = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-goog-api-key': geminiApiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [
-            {
-              role: 'user',
-              parts: [...imageParts, { text: userPrompt }],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.1,
-            maxOutputTokens: 1024,
+
+  const geminiModels = ['gemini-flash-latest', 'gemini-3.5-flash-lite'];
+  let lastError = 'Error Gemini';
+
+  for (const modelName of geminiModels) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 16000);
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-goog-api-key': geminiApiKey,
           },
-        }),
-        signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [
+              {
+                role: 'user',
+                parts: [...imageParts, { text: userPrompt }],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.1,
+              maxOutputTokens: 2048,
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.error?.message || `HTTP ${res.status}`;
+        lastError = `${modelName} ${res.status}: ${msg}`;
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, error: lastError };
+        }
+        continue;
       }
-    );
 
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      const msg = data?.error?.message || `HTTP ${res.status}`;
-      return { ok: false, error: `${res.status}: ${msg}` };
+      const rawText = (data?.candidates?.[0]?.content?.parts || [])
+        .map((p) => p?.text || '')
+        .join('')
+        .trim();
+      const parsed = parseAiJsonResponse(rawText);
+      if (!parsed || !parsed.text) {
+        lastError = `${modelName}: Respons Gemini kosong atau tidak valid`;
+        continue;
+      }
+      return { ok: true, parsed, model: modelName };
+    } catch (err) {
+      const msg = err?.name === 'AbortError' ? 'Timeout (>16s)' : err?.message || 'Error koneksi Gemini';
+      lastError = `${modelName}: ${msg}`;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const rawText = (data?.candidates?.[0]?.content?.parts || [])
-      .map((p) => p?.text || '')
-      .join('')
-      .trim();
-    const parsed = parseAiJsonResponse(rawText);
-    if (!parsed || !parsed.text) {
-      return { ok: false, error: 'Respons Gemini kosong atau tidak valid' };
-    }
-    return { ok: true, parsed, model: 'gemini-flash-latest' };
-  } catch (err) {
-    const msg = err?.name === 'AbortError' ? 'Timeout (>18s)' : err?.message || 'Error koneksi Gemini';
-    return { ok: false, error: msg };
-  } finally {
-    clearTimeout(timer);
   }
+
+  return { ok: false, error: lastError };
 }
 
 async function callNvidiaBackup({ systemPrompt, userPrompt }) {
@@ -882,13 +895,13 @@ async function callNvidiaBackup({ systemPrompt, userPrompt }) {
   }
 }
 
-// Otak AI: Gemini Flash Utama (+ Vision Warna Indikator Modem) dengan Backup NVIDIA Nemotron
+// Otak AI: Gemini Flash Utama (+ Vision Warna Indikator & Jenis Foto Modem) dengan Backup NVIDIA Nemotron
 async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '', fullConversationText = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
-  const cachedIndicator = ticketIndicatorCache.get(ticket.id) || '';
-  const statusIndikatorText = cachedIndicator
-    ? cachedIndicator
+  const cachedVision = ticketVisionCache.get(ticket.id) || null;
+  const statusIndikatorText = cachedVision?.indicatorSummary
+    ? cachedVision.indicatorSummary
     : isLoss
     ? 'lampu indikator merah (LOS)'
     : 'tidak ada indikator merah';
@@ -940,8 +953,14 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     hasImages = ticketImageRows.length > 0;
   } catch { }
 
-  const photoInfo = hasImages
-    ? 'foto lampu indikator modem dan nomor SN di bagian belakang sudah kami kirimkan di atas ya Kak'
+  const photoInfo = cachedVision?.photoSummary
+    ? cachedVision.photoSummary
+    : hasImages
+    ? 'foto lampiran sudah dikirim di atas (bedakan dengan jujur dari isi foto: jika hanya tampak lampu indikator modem depan, sampaikan foto lampu indikator modem sudah dilampirkan namun foto nomor SN tidak terlampir; JANGAN mengklaim nomor SN sudah dikirim bila tidak ada foto stiker SN belakang)'
+    : 'untuk foto saat ini belum dapat kami lampirkan';
+
+  const defaultPhotoSafeReply = hasImages
+    ? 'foto lampiran sudah dikirimkan di atas (untuk foto lain yang belum terlampir belum tersedia saat ini)'
     : 'untuk foto saat ini belum dapat kami lampirkan';
 
   const cleanComplaintForReply = (ticket.complaint || '')
@@ -953,7 +972,7 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${cleanComplaintForReply || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
       : ticketCategory === 'fix_billing'
       ? `Baik ${csSalutation}, mohon bantuannya untuk proses Fix Billing / Buatkan Tiket FDB sesuai rincian pembayaran pelanggan. Untuk ${contactInfo}. Terima kasih.`
-      : `Baik ${csSalutation}, kendala ${cleanComplaintForReply || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${photoInfo}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
+      : `Baik ${csSalutation}, kendala ${cleanComplaintForReply || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${cachedVision?.photoSummary || defaultPhotoSafeReply}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
 
   const categoryGuidance =
     ticketCategory === 'ubah_data'
@@ -971,7 +990,13 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
      5) Jika CS menolak atau menjelaskan alasan spesifik mengapa tidak bisa diproses/dibuatkan tiket FDB (misal layanan downgrade/tagihan baru memang wajib bayar atau "tidak dapat kami tindaklanjuti"): JANGAN MEMAKSA meminta Buatkan Tiket FDB dan JANGAN menulis "Mohon bantuannya untuk diproses lebih lanjut"! Terima penjelasan CS dengan sopan, sampaikan akan diinfokan ke pelanggan, akhiri "${timeContext.greeting}!", WAJIB set is_closing: true, dan ticket_number: "Tidak Dapat Ditindaklanjuti CS".
      6) Jika CS memberikan nomor tiket resmi baru (kode 8 karakter seperti RPH...): set is_closing: true dan ticket_number: "[KODE_TIKET]".`
       : `   - Pertanyaan sejak kapan kendala: Jawab "terjadi sejak hari ini / tadi siang".
-   - Pertanyaan foto modem dan nomor SN: Jawab "${photoInfo}".
+   - Pertanyaan foto modem dan nomor SN: ${
+     cachedVision?.photoSummary
+       ? `Jawab jujur sesuai hasil foto: "${cachedVision.photoSummary}".`
+       : hasImages
+       ? 'PERIKSA foto yang dilampirkan! Jika foto hanya menampilkan lampu indikator modem depan dan TIDAK menampilkan stiker nomor SN bagian belakang, jawab jujur: "untuk foto lampu indikator modem sudah dilampirkan seperti di atas, sedangkan untuk foto nomor SN belum terlampirkan." Sebaliknya jika hanya foto stiker SN belakang, sebut hanya foto SN yang terlampir. JANGAN pernah mengklaim SN sudah dikirim bila fotonya bukan foto SN!'
+       : 'Jawab "untuk foto modem dan nomor SN saat ini belum terlampirkan".'
+   }
    - Kondisi modem: Jawab "${statusIndikatorText}".
    - Apakah sudah restart modem: Jawab "sudah dicoba matikan dan restart modem selama beberapa menit namun kendala tetap sama".`;
 
@@ -1008,7 +1033,7 @@ DATA PELANGGAN KITA:
 - No Telepon Alternatif: ${ticket.alt_phone || 'Tidak Ada'}
 - Keluhan / Permintaan: ${ticket.complaint}
 - Kondisi Indikator Modem (teks/cache): ${ticketCategory === 'gangguan' ? statusIndikatorText : 'Tidak relevan (bukan gangguan fisik)'}
-- Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}${hasImages && ticketCategory === 'gangguan' ? '\n- ANALISIS FOTO MODEM (JIKA DILAMPIRKAN): Perhatikan gambar perangkat/modem yang dilampirkan! Simpulkan warna lampu indikator LED yang benar-benar terlihat (misal: lampu LOS merah menyala/berkedip, lampu PON hijau, atau lampu internet mati) secara singkat di field "indicator_summary", dan gunakan kesimpulan visual tersebut untuk menjawab CS tentang kondisi lampu modem (lebih akurat daripada tebakan teks!).' : ''}
+- Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}${hasImages && ticketCategory === 'gangguan' ? '\n- ANALISIS FOTO MODEM (WAJIB TELITI & JUJUR): Perhatikan gambar perangkat/modem yang dilampirkan!\n  1) Di "indicator_summary": simpulkan warna lampu indikator LED yang benar-benar terlihat (misal: "lampu indikator LOS menyala merah, lampu POWER hijau").\n  2) Di "photo_summary": bedakan dengan jelas apakah foto hanya menunjukkan bagian DEPAN / lampu indikator modem saja, stiker SN bagian BELAKANG saja, atau keduanya (contoh: "foto lampu indikator modem sudah dilampirkan seperti di atas, namun foto nomor SN tidak terlampir"). Gunakan kesimpulan jujur ini di jawaban "text" jika CS meminta foto SN atau foto modem!' : ''}
 
 KELUARAN HANYA JSON VALID:
 {
@@ -1016,7 +1041,8 @@ KELUARAN HANYA JSON VALID:
   "text": "isi balasan ke CS",
   "ticket_number": null,
   "is_closing": false,
-  "indicator_summary": null
+  "indicator_summary": null,
+  "photo_summary": null
 }`;
 
   if (!geminiApiKey || !nvidiaApiKey) {
@@ -1056,7 +1082,12 @@ KELUARAN HANYA JSON VALID:
 
   try {
     let imageParts = [];
-    if (geminiApiKey && hasImages && ticketCategory === 'gangguan' && !cachedIndicator) {
+    if (
+      geminiApiKey &&
+      hasImages &&
+      ticketCategory === 'gangguan' &&
+      (!cachedVision?.indicatorSummary || !cachedVision?.photoSummary)
+    ) {
       imageParts = await loadTicketImageParts(ticketImageRows);
     }
 
@@ -1071,9 +1102,24 @@ KELUARAN HANYA JSON VALID:
         parsed = geminiRes.parsed;
         logEvent(`✓ [AI GEMINI] Balasan dibuat via ${geminiRes.model}${imageParts.length > 0 ? ` (+${imageParts.length} foto modem)` : ''}.`);
         const summary = typeof parsed.indicator_summary === 'string' ? parsed.indicator_summary.trim() : '';
-        if (summary && summary.toLowerCase() !== 'null') {
-          ticketIndicatorCache.set(ticket.id, summary);
-          logEvent(`📷 [GEMINI VISION] Warna indikator modem disimpulkan: "${summary}"`);
+        const photoSum = typeof parsed.photo_summary === 'string' ? parsed.photo_summary.trim() : '';
+        const nextIndicator = summary && summary.toLowerCase() !== 'null'
+          ? summary
+          : cachedVision?.indicatorSummary || '';
+        const nextPhoto = photoSum && photoSum.toLowerCase() !== 'null'
+          ? photoSum
+          : cachedVision?.photoSummary || '';
+        if (nextIndicator || nextPhoto) {
+          ticketVisionCache.set(ticket.id, {
+            indicatorSummary: nextIndicator,
+            photoSummary: nextPhoto,
+          });
+          if (summary && summary.toLowerCase() !== 'null') {
+            logEvent(`📷 [GEMINI VISION] Warna indikator modem: "${summary}"`);
+          }
+          if (photoSum && photoSum.toLowerCase() !== 'null') {
+            logEvent(`📷 [GEMINI VISION] Isi foto lampiran: "${photoSum}"`);
+          }
         }
       } else {
         console.warn(`⚠️ [AI GEMINI] Gagal (${geminiRes.error}), beralih ke backup NVIDIA Nemotron...`);
