@@ -185,6 +185,7 @@ function loadEnv() {
     (process.env.NEXT_PUBLIC_NEON_DATA_API_URL || process.env.NEON_DATA_API_URL || DEFAULT_NEON_DATA_API_URL).trim();
   let supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL;
   let supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY;
+  let geminiApiKey = process.env.GEMINI_API_KEY || '';
   let nvidiaApiKey = process.env.NVIDIA_NIM_API_KEY || '';
 
   for (const p of envPaths) {
@@ -208,6 +209,8 @@ function loadEnv() {
           supabaseUrl = val;
         } else if (key === 'NEXT_PUBLIC_SUPABASE_ANON_KEY') {
           supabaseAnonKey = val;
+        } else if (key === 'GEMINI_API_KEY') {
+          geminiApiKey = val;
         } else if (key === 'NVIDIA_NIM_API_KEY') {
           nvidiaApiKey = val;
         }
@@ -221,6 +224,7 @@ function loadEnv() {
     neonDataApiUrl,
     supabaseUrl,
     supabaseAnonKey,
+    geminiApiKey,
     nvidiaApiKey,
   };
 }
@@ -231,6 +235,7 @@ let {
   neonDataApiUrl,
   supabaseUrl,
   supabaseAnonKey,
+  geminiApiKey,
   nvidiaApiKey,
 } = loadEnv();
 
@@ -251,11 +256,12 @@ function saveLocalEnv(config) {
   try {
     const envPath = path.resolve(__dirname, '.env');
     const content = [
-      '# Konfigurasi Koneksi Cloudflare + Neon + Supabase Storage & AI Nemotron (Auto-Generated)',
+      '# Konfigurasi Koneksi Cloudflare + Neon + Supabase Storage & AI Gemini/Nemotron (Auto-Generated)',
       `SITE_URL=${config.siteUrl || DEFAULT_SITE_URL}`,
       `NEXT_PUBLIC_NEON_DATA_API_URL=${config.neonDataApiUrl || DEFAULT_NEON_DATA_API_URL}`,
       `NEXT_PUBLIC_SUPABASE_URL=${config.supabaseUrl || DEFAULT_SUPABASE_URL}`,
       `NEXT_PUBLIC_SUPABASE_ANON_KEY=${config.supabaseAnonKey || DEFAULT_SUPABASE_ANON_KEY}`,
+      `GEMINI_API_KEY=${config.geminiApiKey || ''}`,
       `NVIDIA_NIM_API_KEY=${config.nvidiaApiKey || ''}`,
     ].join('\n') + '\n';
     fs.writeFileSync(envPath, content, 'utf-8');
@@ -265,7 +271,7 @@ function saveLocalEnv(config) {
   }
 }
 
-// Sinkronisasi otomatis konfigurasi & NVIDIA_NIM_API_KEY dari Neon Postgres
+// Sinkronisasi otomatis konfigurasi & API Key AI (Gemini utama + NVIDIA backup) dari Neon Postgres
 let lastConfigSyncTime = 0;
 let queueWaitReminderMinutes = 2;
 
@@ -275,27 +281,46 @@ function parseQueueWaitMinutes(rawVal, fallback = 2) {
   return Math.min(60, num);
 }
 
+function normalizeSettingString(rawVal) {
+  if (rawVal === null || rawVal === undefined) return '';
+  return (typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal))
+    .replace(/^"|"$/g, '')
+    .trim();
+}
+
 async function syncRemoteConfig() {
   lastConfigSyncTime = Date.now();
   try {
     const { data: settingsRows, error } = await db
       .from('ticketing_settings')
       .select('key, value')
-      .in('key', ['nvidia_nim_api_key', 'queue_wait_reminder_minutes']);
+      .in('key', ['gemini_api_key', 'nvidia_nim_api_key', 'queue_wait_reminder_minutes']);
 
     if (!error && Array.isArray(settingsRows)) {
+      let keyUpdated = false;
+
+      const geminiRow = settingsRows.find((r) => r.key === 'gemini_api_key');
+      if (geminiRow?.value) {
+        const serverGemini = normalizeSettingString(geminiRow.value);
+        if (serverGemini && serverGemini !== geminiApiKey) {
+          geminiApiKey = serverGemini;
+          keyUpdated = true;
+          logEvent(`[CONFIG] ✓ Gemini API Key disinkronkan dari server (${geminiApiKey.slice(0, 8)}...)`);
+        }
+      }
+
       const apiRow = settingsRows.find((r) => r.key === 'nvidia_nim_api_key');
       if (apiRow?.value) {
-        const rawVal = apiRow.value;
-        const serverKey = (typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal))
-          .replace(/^"|"$/g, '')
-          .trim();
-
+        const serverKey = normalizeSettingString(apiRow.value);
         if (serverKey && serverKey !== nvidiaApiKey) {
           nvidiaApiKey = serverKey;
-          logEvent(`[CONFIG] ✓ NVIDIA NIM API Key disinkronkan dari server (${nvidiaApiKey.slice(0, 10)}...)`);
-          saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+          keyUpdated = true;
+          logEvent(`[CONFIG] ✓ NVIDIA NIM API Key (backup) disinkronkan dari server (${nvidiaApiKey.slice(0, 10)}...)`);
         }
+      }
+
+      if (keyUpdated) {
+        saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, geminiApiKey, nvidiaApiKey });
       }
 
       const waitRow = settingsRows.find((r) => r.key === 'queue_wait_reminder_minutes');
@@ -309,8 +334,8 @@ async function syncRemoteConfig() {
 
   // Jika file .env lokal belum ada tapi kredensial tersedia, simpan otomatis
   const envPath = path.resolve(__dirname, '.env');
-  if (!fs.existsSync(envPath) && nvidiaApiKey) {
-    saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, nvidiaApiKey });
+  if (!fs.existsSync(envPath) && (geminiApiKey || nvidiaApiKey)) {
+    saveLocalEnv({ siteUrl, neonDataApiUrl, supabaseUrl, supabaseAnonKey, geminiApiKey, nvidiaApiKey });
   }
 }
 
@@ -701,11 +726,172 @@ function detectTicketCategory(complaint) {
   return 'gangguan';
 }
 
-// Otak AI: Menjawab Pertanyaan CS ICONNET Sesuai Data Tiket & Deteksi Penutupan Percakapan
+const ticketIndicatorCache = new Map();
+
+async function loadTicketImageParts(ticketImages = []) {
+  const parts = [];
+  for (const img of (ticketImages || []).slice(0, 2)) {
+    if (!img?.storage_path) continue;
+    try {
+      const { data: fileData, error } = await storageClient
+        .from('ticket-images')
+        .download(img.storage_path);
+      if (error || !fileData) continue;
+      const buffer = Buffer.from(await fileData.arrayBuffer());
+      if (!buffer.length || buffer.length > 4 * 1024 * 1024) continue;
+      const lowerPath = img.storage_path.toLowerCase();
+      const mimeType = lowerPath.endsWith('.png')
+        ? 'image/png'
+        : lowerPath.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+      parts.push({
+        inline_data: {
+          mime_type: mimeType,
+          data: buffer.toString('base64'),
+        },
+      });
+    } catch { }
+  }
+  return parts;
+}
+
+function parseAiJsonResponse(rawText) {
+  const cleaned = String(rawText || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object') {
+      if (!parsed.action) parsed.action = 'reply';
+      return parsed;
+    }
+  } catch { }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object') {
+        if (!parsed.action) parsed.action = 'reply';
+        return parsed;
+      }
+    } catch { }
+  }
+  return { action: 'reply', text: cleaned, is_closing: false, ticket_number: null };
+}
+
+async function callGeminiFlash({ systemPrompt, userPrompt, imageParts = [] }) {
+  if (!geminiApiKey) {
+    return { ok: false, error: 'GEMINI_API_KEY kosong' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18000);
+  try {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-goog-api-key': geminiApiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [
+            {
+              role: 'user',
+              parts: [...imageParts, { text: userPrompt }],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+            maxOutputTokens: 1024,
+          },
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      return { ok: false, error: `${res.status}: ${msg}` };
+    }
+
+    const rawText = (data?.candidates?.[0]?.content?.parts || [])
+      .map((p) => p?.text || '')
+      .join('')
+      .trim();
+    const parsed = parseAiJsonResponse(rawText);
+    if (!parsed || !parsed.text) {
+      return { ok: false, error: 'Respons Gemini kosong atau tidak valid' };
+    }
+    return { ok: true, parsed, model: 'gemini-flash-latest' };
+  } catch (err) {
+    const msg = err?.name === 'AbortError' ? 'Timeout (>18s)' : err?.message || 'Error koneksi Gemini';
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callNvidiaBackup({ systemPrompt, userPrompt }) {
+  if (!nvidiaApiKey) {
+    return { ok: false, error: 'NVIDIA_NIM_API_KEY kosong' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18000);
+  try {
+    const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${nvidiaApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.1,
+        max_tokens: 350,
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+      signal: controller.signal,
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      return { ok: false, error: `${res.status}: ${msg}` };
+    }
+
+    const rawContent = data?.choices?.[0]?.message?.content || '';
+    const parsed = parseAiJsonResponse(rawContent);
+    if (!parsed || !parsed.text) {
+      return { ok: false, error: 'Respons NVIDIA kosong atau tidak valid' };
+    }
+    return { ok: true, parsed, model: 'nvidia/nemotron-3.5-lightning-30b-a3b' };
+  } catch (err) {
+    const msg = err?.name === 'AbortError' ? 'Timeout (>18s)' : err?.message || 'Error koneksi NVIDIA';
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Otak AI: Gemini Flash Utama (+ Vision Warna Indikator Modem) dengan Backup NVIDIA Nemotron
 async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '', fullConversationText = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
-  const statusIndikatorText = isLoss ? 'lampu indikator merah (LOS)' : 'tidak ada indikator merah';
+  const cachedIndicator = ticketIndicatorCache.get(ticket.id) || '';
+  const statusIndikatorText = cachedIndicator
+    ? cachedIndicator
+    : isLoss
+    ? 'lampu indikator merah (LOS)'
+    : 'tidak ada indikator merah';
   const timeContext = getWitaTimeContext();
 
   // Ekstrak nama CS jika ada di riwayat pesan masuk (contoh: "dengan Nia yang akan membantu")
@@ -744,12 +930,14 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
 
   // Cek apakah tiket memiliki foto lampiran di database Neon
   let hasImages = false;
+  let ticketImageRows = [];
   try {
     const { data: ticketImages } = await db
       .from('ticket_images')
-      .select('id')
+      .select('id, storage_path')
       .eq('ticket_id', ticket.id);
-    hasImages = Boolean(ticketImages && ticketImages.length > 0);
+    ticketImageRows = Array.isArray(ticketImages) ? ticketImages : [];
+    hasImages = ticketImageRows.length > 0;
   } catch { }
 
   const photoInfo = hasImages
@@ -819,23 +1007,24 @@ DATA PELANGGAN KITA:
 - No Telepon: ${ticket.phone || '-'}
 - No Telepon Alternatif: ${ticket.alt_phone || 'Tidak Ada'}
 - Keluhan / Permintaan: ${ticket.complaint}
-- Kondisi Indikator Modem: ${ticketCategory === 'gangguan' ? statusIndikatorText : 'Tidak relevan (bukan gangguan fisik)'}
-- Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}
+- Kondisi Indikator Modem (teks/cache): ${ticketCategory === 'gangguan' ? statusIndikatorText : 'Tidak relevan (bukan gangguan fisik)'}
+- Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}${hasImages && ticketCategory === 'gangguan' ? '\n- ANALISIS FOTO MODEM (JIKA DILAMPIRKAN): Perhatikan gambar perangkat/modem yang dilampirkan! Simpulkan warna lampu indikator LED yang benar-benar terlihat (misal: lampu LOS merah menyala/berkedip, lampu PON hijau, atau lampu internet mati) secara singkat di field "indicator_summary", dan gunakan kesimpulan visual tersebut untuk menjawab CS tentang kondisi lampu modem (lebih akurat daripada tebakan teks!).' : ''}
 
 KELUARAN HANYA JSON VALID:
 {
   "action": "reply",
   "text": "isi balasan ke CS",
   "ticket_number": null,
-  "is_closing": false
+  "is_closing": false,
+  "indicator_summary": null
 }`;
 
-  if (!nvidiaApiKey) {
+  if (!geminiApiKey || !nvidiaApiKey) {
     await syncRemoteConfig();
   }
 
-  if (!nvidiaApiKey) {
-    console.warn('⚠️ [AI] NVIDIA_NIM_API_KEY belum tersedia di server maupun lokal.');
+  if (!geminiApiKey && !nvidiaApiKey) {
+    console.warn('⚠️ [AI] GEMINI_API_KEY dan NVIDIA_NIM_API_KEY belum tersedia di server maupun lokal.');
     return {
       action: 'reply',
       text: defaultSafeReply,
@@ -860,41 +1049,52 @@ KELUARAN HANYA JSON VALID:
       : ''
   }PESAN CS TERBARU (FOKUS UTAMA — JAWAB PESAN INI SAJA):\n"""\n${latestOnly || incomingMessage.trim()}\n"""`;
 
+  const userPrompt =
+    ticketCategory === 'gangguan'
+      ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala indikator: ${statusIndikatorText} — jika ada foto terlampir utamakan hasil pengamatan warna LED dari foto, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
+      : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan natural (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'}. Catatan: seluruh rincian pelanggan sudah dikirim di pesan pembuka paling atas, jadi JANGAN spam mengulang nomor telepon/invoice/nominal kecuali CS menanyakannya di pesan terbaru. Jika CS hanya berterima kasih atas data atau meminta maaf atas kendala, cukup balas singkat 1 kalimat (mis. "Oke Kak, terima kasih. Mohon dibantu proses ya Kak."). Abaikan pertanyaan lama di konteks sebelumnya. DILARANG menyebut "pelanggan saya", "nomor saya", "pelanggan tersebut", atau lampu modem. Jika CS sudah menyelesaikan penyesuaian atau menolak dengan alasan jelas, tutup ramah (is_closing: true). Kembalikan format JSON saja.`;
+
   try {
-    const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${nvidiaApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
-        messages: [
-          { role: 'system', content: prompt },
-          {
-            role: 'user',
-            content:
-              ticketCategory === 'gangguan'
-                ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala: ${statusIndikatorText}, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
-                : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan natural (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'}. Catatan: seluruh rincian pelanggan sudah dikirim di pesan pembuka paling atas, jadi JANGAN spam mengulang nomor telepon/invoice/nominal kecuali CS menanyakannya di pesan terbaru. Jika CS hanya berterima kasih atas data atau meminta maaf atas kendala, cukup balas singkat 1 kalimat (mis. "Oke Kak, terima kasih. Mohon dibantu proses ya Kak."). Abaikan pertanyaan lama di konteks sebelumnya. DILARANG menyebut "pelanggan saya", "nomor saya", "pelanggan tersebut", atau lampu modem. Jika CS sudah menyelesaikan penyesuaian atau menolak dengan alasan jelas, tutup ramah (is_closing: true). Kembalikan format JSON saja.`,
-          },
-        ],
-        temperature: 0.1,
-        max_tokens: 300,
-        chat_template_kwargs: { enable_thinking: false },
-      }),
-    });
+    let imageParts = [];
+    if (geminiApiKey && hasImages && ticketCategory === 'gangguan' && !cachedIndicator) {
+      imageParts = await loadTicketImageParts(ticketImageRows);
+    }
 
-    const data = await res.json();
-    const rawContent = data.choices?.[0]?.message?.content || '';
-    const cleaned = rawContent.replace(/```json/gi, '').replace(/```/g, '').trim();
+    let parsed = null;
+    if (geminiApiKey) {
+      const geminiRes = await callGeminiFlash({
+        systemPrompt: prompt,
+        userPrompt,
+        imageParts,
+      });
+      if (geminiRes.ok && geminiRes.parsed) {
+        parsed = geminiRes.parsed;
+        logEvent(`✓ [AI GEMINI] Balasan dibuat via ${geminiRes.model}${imageParts.length > 0 ? ` (+${imageParts.length} foto modem)` : ''}.`);
+        const summary = typeof parsed.indicator_summary === 'string' ? parsed.indicator_summary.trim() : '';
+        if (summary && summary.toLowerCase() !== 'null') {
+          ticketIndicatorCache.set(ticket.id, summary);
+          logEvent(`📷 [GEMINI VISION] Warna indikator modem disimpulkan: "${summary}"`);
+        }
+      } else {
+        console.warn(`⚠️ [AI GEMINI] Gagal (${geminiRes.error}), beralih ke backup NVIDIA Nemotron...`);
+      }
+    }
 
-    let parsed;
-    try {
-      parsed = JSON.parse(cleaned);
-      if (!parsed.action) parsed.action = 'reply';
-    } catch {
-      parsed = { action: 'reply', text: cleaned, is_closing: false, ticket_number: null };
+    if (!parsed && nvidiaApiKey) {
+      const nvidiaRes = await callNvidiaBackup({
+        systemPrompt: prompt,
+        userPrompt,
+      });
+      if (nvidiaRes.ok && nvidiaRes.parsed) {
+        parsed = nvidiaRes.parsed;
+        logEvent(`✓ [AI BACKUP NVIDIA] Balasan dibuat via ${nvidiaRes.model}.`);
+      } else {
+        console.warn(`⚠️ [AI BACKUP NVIDIA] Gagal (${nvidiaRes.error}).`);
+      }
+    }
+
+    if (!parsed) {
+      parsed = { action: 'reply', text: defaultSafeReply, is_closing: false, ticket_number: null };
     }
 
     // Post-processing Sanitizer untuk menjamin 100% akurasi respon
