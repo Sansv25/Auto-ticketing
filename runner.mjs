@@ -1933,16 +1933,6 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
   }
 
-  if (openingMsgIndex === -1 && activeTicket.customer_id) {
-    const minSearchIdx = otherTicketBarrierIdx >= 0 ? otherTicketBarrierIdx + 1 : 0;
-    for (let i = minSearchIdx; i < messages.length; i++) {
-      if (messages[i].text.includes(activeTicket.customer_id)) {
-        openingMsgIndex = i;
-        break;
-      }
-    }
-  }
-
   const { data: ticketDbMsgs } = await db
     .from('ticket_messages')
     .select('direction, body')
@@ -1961,52 +1951,87 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
   // Fallback jika pesan pembuka ter-unmount oleh virtual scroller Instagram (misal saat chat sangat panjang)
   if (openingMsgIndex === -1) {
     const minIdx = otherTicketBarrierIdx >= 0 ? otherTicketBarrierIdx + 1 : 0;
+
+    // Utamakan anchor unik milik tiket ini (bukan frasa generik yang bisa muncul di tiket sebelumnya)
+    const isGenericBoilerplate = (norm) =>
+      norm.includes('seluruh agent') ||
+      norm.includes('melayani pelanggan lain') ||
+      norm.includes('saat ini kami masih menunggu') ||
+      norm.includes('ada lagi yang dapat kami bantu') ||
+      norm.includes('siap melayani sepenuh hati') ||
+      norm.includes('chat akan kami akhiri') ||
+      norm.includes('sudah cukup dan tidak ada lagi');
+
     const knownAnchors = (ticketDbMsgs || [])
       .map((m) => ({
         direction: m.direction,
         norm: (m.body || '').replace(/\s+/g, ' ').trim().toLowerCase(),
       }))
-      .filter((a) => a.norm.length >= 25);
+      .filter(
+        (a) =>
+          (a.direction === 'out' && a.norm.length >= 10 && !isGenericBoilerplate(a.norm)) ||
+          (a.direction === 'in' && a.norm.length >= 30 && !isGenericBoilerplate(a.norm))
+      );
 
     const isKnownMatch = (msgItem) => {
       const msgNorm = (msgItem.text || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      if (msgNorm.length < 25) return null;
+      if (msgNorm.length < 10) return null;
       return (
-        knownAnchors.find(
-          (a) =>
-            a.direction === msgItem.direction &&
-            (msgNorm === a.norm ||
-              msgNorm.includes(a.norm.slice(0, 45)) ||
-              a.norm.includes(msgNorm.slice(0, 45)))
-        ) || null
+        knownAnchors.find((a) => {
+          if (a.direction !== msgItem.direction) return false;
+          if (a.norm.length < 25 || msgNorm.length < 25) {
+            return msgNorm === a.norm;
+          }
+          return (
+            msgNorm === a.norm ||
+            msgNorm.includes(a.norm.slice(0, 45)) ||
+            a.norm.includes(msgNorm.slice(0, 45))
+          );
+        }) || null
       );
     };
 
-    // Cari dari pesan paling bawah agar tidak salah mengaitkan bubble milik tiket sebelumnya
-    let anchorIdx = -1;
-    let anchorDir = null;
-    for (let i = messages.length - 1; i >= minIdx; i--) {
+    // Cari anchor paling awal (kronologis setelah barrier tiket sebelumnya) agar bubble CS di tengah tidak terlewati
+    let anchorStart = -1;
+    let anchorMsgIdx = -1;
+    for (let i = minIdx; i < messages.length; i++) {
       const m = isKnownMatch(messages[i]);
       if (m) {
-        anchorIdx = i;
-        anchorDir = m.direction;
-        // Mundur selama masih berada di rangkaian bubble tiket ini yang ter-render di DOM
-        for (let j = i - 1; j >= minIdx; j--) {
-          const prevMatch = isKnownMatch(messages[j]);
-          if (prevMatch) {
-            anchorIdx = j;
-            anchorDir = prevMatch.direction;
-          } else {
-            break;
-          }
-        }
+        anchorMsgIdx = i;
+        anchorStart = m.direction === 'out' ? i + 1 : i;
         break;
       }
     }
 
-    if (anchorIdx !== -1) {
-      openingMsgIndex = anchorIdx;
-      startIndex = anchorDir === 'out' ? anchorIdx + 1 : anchorIdx;
+    // Cek juga kemunculan customer_id setelah barrier:
+    // - jika milik bubble 'out', itu pesan keluar -> mulai setelahnya (i + 1)
+    // - jika milik bubble 'in' (mis. konfirmasi CS yang mengulang ID Pelanggan), JANGAN dilewati (mulai dari i)
+    let custStart = -1;
+    let custMsgIdx = -1;
+    if (activeTicket.customer_id) {
+      for (let i = minIdx; i < messages.length; i++) {
+        if ((messages[i].text || '').includes(activeTicket.customer_id)) {
+          custMsgIdx = i;
+          custStart = messages[i].direction === 'out' ? i + 1 : i;
+          break;
+        }
+      }
+    }
+
+    if (anchorStart !== -1 && custStart !== -1) {
+      if (custStart <= anchorStart) {
+        openingMsgIndex = custMsgIdx;
+        startIndex = custStart;
+      } else {
+        openingMsgIndex = anchorMsgIdx;
+        startIndex = anchorStart;
+      }
+    } else if (anchorStart !== -1) {
+      openingMsgIndex = anchorMsgIdx;
+      startIndex = anchorStart;
+    } else if (custStart !== -1) {
+      openingMsgIndex = custMsgIdx;
+      startIndex = custStart;
     } else if (activeTicket.started_at && !options.requireOpeningIndex) {
       openingMsgIndex = minIdx;
       startIndex = minIdx;
