@@ -274,6 +274,8 @@ function saveLocalEnv(config) {
 // Sinkronisasi otomatis konfigurasi & API Key AI (Gemini utama + NVIDIA backup) dari Neon Postgres
 let lastConfigSyncTime = 0;
 let queueWaitReminderMinutes = 2;
+let globalAiAutoEnabled = true;
+let maxAiTurnsSetting = 4;
 
 function parseQueueWaitMinutes(rawVal, fallback = 2) {
   const num = Number(rawVal);
@@ -294,7 +296,13 @@ async function syncRemoteConfig() {
     const { data: settingsRows, error } = await db
       .from('ticketing_settings')
       .select('key, value')
-      .in('key', ['gemini_api_key', 'nvidia_nim_api_key', 'queue_wait_reminder_minutes']);
+      .in('key', [
+        'gemini_api_key',
+        'nvidia_nim_api_key',
+        'queue_wait_reminder_minutes',
+        'ai_auto_enabled',
+        'max_ai_turns',
+      ]);
 
     if (!error && Array.isArray(settingsRows)) {
       let keyUpdated = false;
@@ -326,6 +334,19 @@ async function syncRemoteConfig() {
       const waitRow = settingsRows.find((r) => r.key === 'queue_wait_reminder_minutes');
       if (waitRow && waitRow.value !== null && waitRow.value !== undefined) {
         queueWaitReminderMinutes = parseQueueWaitMinutes(waitRow.value, queueWaitReminderMinutes);
+      }
+
+      const aiAutoRow = settingsRows.find((r) => r.key === 'ai_auto_enabled');
+      if (aiAutoRow && typeof aiAutoRow.value === 'boolean') {
+        globalAiAutoEnabled = aiAutoRow.value;
+      }
+
+      const maxTurnsRow = settingsRows.find((r) => r.key === 'max_ai_turns');
+      if (maxTurnsRow && maxTurnsRow.value !== null && maxTurnsRow.value !== undefined) {
+        const parsedTurns = Number(maxTurnsRow.value);
+        if (Number.isFinite(parsedTurns) && parsedTurns > 0) {
+          maxAiTurnsSetting = parsedTurns;
+        }
       }
     }
   } catch (e) {
@@ -1032,9 +1053,245 @@ function findInventedCredentialsInReply(replyText, ticket, adminHistoryText = ''
   return null;
 }
 
+const RAW_WA_REPLY_STOPWORDS = new Set([
+  'terdaftar', 'sesuai', 'pelanggan', 'adalah', 'berikut', 'mohon', 'sudah',
+  'tetap', 'sama', 'dengan', 'menjadi', 'untuk', 'kakak', 'terima', 'kasih',
+  'masih', 'belum', 'tidak', 'perubahan', 'katasandi', 'password', 'sandi',
+  'wifi', 'ssid', 'email', 'nomor', 'proses', 'diproses', 'bantu', 'dibantu',
+  'bantuan', 'bantuannya', 'karakter', 'baru', 'lama', 'data', 'baik', 'diatas',
+  'lanjut', 'internet', 'jaringan', 'laporan', 'tiket', 'kendala', 'iconnet',
+  'silakan', 'tolong', 'infokan', 'informasikan', 'konfirmasi', 'kirim', 'dikirim',
+  'dikirimkan', 'mengirim', 'mengirimkan', 'selamat', 'pagi', 'siang', 'sore', 'malam',
+]);
+
+/** Build a safe non-copying reply that points CS to the raw WA text sent above. */
+function buildRawWaSafeReply(csSalutation, ticketCategory) {
+  if (ticketCategory === 'ubah_data') {
+    return `Baik ${csSalutation}, untuk data perubahan sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`;
+  }
+  if (ticketCategory === 'fix_billing') {
+    return `Baik ${csSalutation}, untuk data pembayaran sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu Buatkan Tiket FDB ya Kak. Terima kasih.`;
+  }
+  return `Baik ${csSalutation}, untuk data sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`;
+}
+
+function extractRawSensitiveValues(ticket) {
+  const values = new Set();
+  const addToken = (raw) => {
+    const cleaned = String(raw || '').trim().replace(/^["'`]+|["'`.,;:!?]+$/g, '');
+    if (!cleaned || cleaned.length < 4) return;
+    const lower = cleaned.toLowerCase();
+    if (RAW_WA_REPLY_STOPWORDS.has(lower)) return;
+    values.add(lower);
+  };
+
+  for (const field of [ticket?.customer_id, ticket?.pln_id, ticket?.phone, ticket?.alt_phone, ticket?.email]) {
+    addToken(field);
+    const digits = String(field || '').replace(/\D+/g, '');
+    if (digits.length >= 7) {
+      values.add(digits);
+      if (digits.startsWith('62') && digits.length >= 9) values.add(`0${digits.slice(2)}`);
+      if (digits.startsWith('0') && digits.length >= 9) values.add(`62${digits.slice(1)}`);
+    }
+  }
+
+  const rawText = String(ticket?.complaint || '').replace(/^\[RAW_WA_TEXT\]\s*\n?/i, '');
+  const kvMatches = rawText.matchAll(
+    /(?:username|ssid|nama\s*wi-?fi|password|kata\s*sandi|sandi|pw|email|id\s*pelanggan|id\s*pln|no\.?\s*(?:hp|telp|wa|telepon)|cp(?:\s*alt)?)\s*(?:baru|lama|terdaftar)?\s*[:=-]\s*([^\n]+)/gi
+  );
+  for (const m of kvMatches) {
+    const val = String(m[1] || '').trim();
+    addToken(val);
+    const digits = val.replace(/\D+/g, '');
+    if (digits.length >= 7) values.add(digits);
+    for (const part of val.split(/[\s/,;]+/)) {
+      if (part.length >= 5) addToken(part);
+    }
+  }
+  return Array.from(values);
+}
+
+/** Detect if an AI draft copies/repeats raw WA data fields instead of referring to the opening message. */
+function detectCopiedRawDataInReply(replyText, ticket, latestIncomingBubble = '') {
+  const reply = String(replyText || '').trim();
+  if (!reply) return null;
+  const lowerReply = reply.toLowerCase();
+  const incomingUpper = String(latestIncomingBubble || '').toUpperCase();
+
+  const digitsMatches = reply.replace(/[\s\-+]/g, '').match(/\d{7,}/g) || [];
+  for (const d of digitsMatches) {
+    if (!incomingUpper.includes(d)) return d;
+  }
+
+  if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/i.test(reply)) {
+    return 'email';
+  }
+
+  const explicitKvCopy = reply.match(
+    /(?:id\s*pelanggan|id\s*pln|no\.?\s*(?:hp|telp|wa|telepon)|username|ssid|nama\s*wi-?fi|password|kata\s*sandi|sandi|pw|email)\s*(?:baru|lama|terdaftar)?\s*(?::|=|\badalah\b|\byaitu\b|\bmenjadi\b)\s*["'`]?([^\s,.;!?]{3,40})/i
+  );
+  if (explicitKvCopy?.[1]) {
+    const candidate = explicitKvCopy[1].toLowerCase();
+    if (!RAW_WA_REPLY_STOPWORDS.has(candidate)) return explicitKvCopy[1];
+  }
+
+  const sensitiveValues = extractRawSensitiveValues(ticket);
+  for (const val of sensitiveValues) {
+    const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(lowerReply)) {
+      return val;
+    }
+  }
+  return null;
+}
+
+const SAFE_MAX_AI_OUTBOUND_DEFAULT = 4;
+const SAFE_MAX_TOTAL_OUTBOUND_DEFAULT = 6;
+const SPAM_BURST_WINDOW_MS = 90 * 1000;
+const SPAM_BURST_MIN_COUNT = 3;
+
+function normalizeOutboundForCompare(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/^baik\s+(?:kak|pak|ibu|bpk)(?:\s+[a-z]+)?[\s,.:!-]*/i, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Detect if a proposed reply repeats or forces the same request sent previously. */
+function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
+  const normProposed = normalizeOutboundForCompare(proposedText);
+  if (!normProposed || normProposed.length < 16) return false;
+  const propTokens = new Set(normProposed.split(' ').filter((w) => w.length >= 3));
+
+  const isForcingFdbOrProcess = (norm) =>
+    /(?:buatkan\s+tiket\s+fdb|proses\s+lebih\s+lanjut|sinkron(?:kan)?\s+status\s+pembayaran|mohon\s+dibantu\s+proses)/.test(
+      norm
+    );
+
+  let consecutiveForcingCount = 0;
+  for (let i = previousTexts.length - 1; i >= 0; i--) {
+    if (isForcingFdbOrProcess(normalizeOutboundForCompare(previousTexts[i]))) {
+      consecutiveForcingCount++;
+    } else {
+      break;
+    }
+  }
+  if (consecutiveForcingCount >= 2 && isForcingFdbOrProcess(normProposed)) {
+    return true;
+  }
+
+  for (const prev of previousTexts.slice(-3)) {
+    const normPrev = normalizeOutboundForCompare(prev);
+    if (!normPrev) continue;
+    if (normProposed === normPrev) return true;
+    if (
+      normProposed.length >= 35 &&
+      normPrev.length >= 35 &&
+      (normProposed.includes(normPrev.slice(0, 35)) || normPrev.includes(normProposed.slice(0, 35)))
+    ) {
+      return true;
+    }
+    const prevTokens = new Set(normPrev.split(' ').filter((w) => w.length >= 3));
+    if (propTokens.size >= 5 && prevTokens.size >= 5) {
+      let overlap = 0;
+      for (const t of propTokens) {
+        if (prevTokens.has(t)) overlap++;
+      }
+      const jaccard = overlap / (propTokens.size + prevTokens.size - overlap);
+      if (jaccard >= 0.72) return true;
+    }
+  }
+  return false;
+}
+
+/** Count outbound chats to CS and stop AI automatically on high volume, burst, or repetitive spam. */
+function evaluateOutboundSafetyGuard({
+  outMessages = [],
+  proposedText = '',
+  isClosingReply = false,
+  maxAiTurnsSetting: maxTurnsOverride = SAFE_MAX_AI_OUTBOUND_DEFAULT,
+  globalAiAutoEnabled: globalEnabledOverride = true,
+  nowMs = Date.now(),
+}) {
+  const safeOut = Array.isArray(outMessages) ? outMessages : [];
+  const totalOutboundCount = safeOut.length;
+  const aiMessages = safeOut.filter(
+    (m) => m?.sender === 'ai' && !String(m?.ig_mid || '').startsWith('queue_wait_')
+  );
+  const aiOutboundCount = aiMessages.length;
+  const effectiveMaxAi = Math.min(
+    Math.max(2, Number(maxTurnsOverride) || SAFE_MAX_AI_OUTBOUND_DEFAULT),
+    SAFE_MAX_AI_OUTBOUND_DEFAULT
+  );
+  const effectiveMaxTotal = Math.max(effectiveMaxAi + 2, SAFE_MAX_TOTAL_OUTBOUND_DEFAULT);
+
+  if (globalEnabledOverride === false && !isClosingReply) {
+    return {
+      blocked: true,
+      code: 'global_ai_off',
+      totalOutboundCount,
+      aiOutboundCount,
+      reason: `Mode AI global sedang OFF (Chat ke CS tercatat ${totalOutboundCount}x, AI ${aiOutboundCount}x). Mode AI tiket dimatikan otomatis ke Manual.`,
+    };
+  }
+
+  const recentBurstCount = aiMessages.filter((m) => {
+    const ts = Date.parse(m?.created_at || '');
+    return Number.isFinite(ts) && nowMs - ts <= SPAM_BURST_WINDOW_MS;
+  }).length;
+
+  if (recentBurstCount >= SPAM_BURST_MIN_COUNT) {
+    return {
+      blocked: true,
+      code: 'burst_spam',
+      totalOutboundCount,
+      aiOutboundCount,
+      reason: `Indikasi spam: bot sudah mengirim ${recentBurstCount}x balasan AI dalam 90 detik (Total chat ke CS: ${totalOutboundCount}x). Mode AI dimatikan otomatis ke Manual.`,
+    };
+  }
+
+  if (
+    !isClosingReply &&
+    proposedText &&
+    isRepetitiveOrForcingReply(
+      proposedText,
+      aiMessages.map((m) => m?.body || '')
+    )
+  ) {
+    return {
+      blocked: true,
+      code: 'repetitive_spam',
+      totalOutboundCount,
+      aiOutboundCount,
+      reason: `Indikasi spam / memaksa: draf balasan AI mengulang atau memaksa permintaan yang sama (Total chat ke CS: ${totalOutboundCount}x, AI: ${aiOutboundCount}x). Mode AI dimatikan otomatis ke Manual.`,
+    };
+  }
+
+  if (!isClosingReply && (aiOutboundCount >= effectiveMaxAi || totalOutboundCount >= effectiveMaxTotal)) {
+    return {
+      blocked: true,
+      code: 'outbound_limit',
+      totalOutboundCount,
+      aiOutboundCount,
+      reason: `Batas aman chat ke CS tercapai (Total terkirim: ${totalOutboundCount}x, Balasan AI: ${aiOutboundCount}x). Mode AI dimatikan otomatis ke Manual agar tidak spam.`,
+    };
+  }
+
+  return {
+    blocked: false,
+    code: null,
+    totalOutboundCount,
+    aiOutboundCount,
+    reason: null,
+  };
+}
+
 // Otak AI: Gemini Flash Utama (+ Vision Warna Indikator & Jenis Foto Modem) dengan Backup NVIDIA Nemotron
 async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '', fullConversationText = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
+  const isRawWaText = /^\[RAW_WA_TEXT\]/i.test(String(ticket.complaint || '').trim());
   const isLoss = (ticket.complaint || '').toLowerCase().includes('loss') || (ticket.complaint || '').toLowerCase().includes('los');
   const cachedVision = ticketVisionCache.get(ticket.id) || null;
   const statusIndikatorText = cachedVision?.indicatorSummary
@@ -1131,12 +1388,13 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     .replace(/\[KATEGORI:[^\]]+\]\s*/gi, '')
     .trim();
 
-  const defaultSafeReply =
-    ticketCategory === 'ubah_data'
-      ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${cleanComplaintForReply || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
-      : ticketCategory === 'fix_billing'
-      ? `Baik ${csSalutation}, mohon bantuannya untuk proses Fix Billing / Buatkan Tiket FDB sesuai rincian pembayaran pelanggan. Untuk ${contactInfo}. Terima kasih.`
-      : `Baik ${csSalutation}, kendala ${cleanComplaintForReply || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${cachedVision?.photoSummary || defaultPhotoSafeReply}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
+  const defaultSafeReply = isRawWaText
+    ? buildRawWaSafeReply(csSalutation, ticketCategory)
+    : ticketCategory === 'ubah_data'
+    ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${cleanComplaintForReply || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
+    : ticketCategory === 'fix_billing'
+    ? `Baik ${csSalutation}, mohon bantuannya untuk proses Fix Billing / Buatkan Tiket FDB sesuai rincian pembayaran pelanggan. Untuk ${contactInfo}. Terima kasih.`
+    : `Baik ${csSalutation}, kendala ${cleanComplaintForReply || 'internet'} (${statusIndikatorText}) terjadi sejak hari ini. Untuk ${contactInfo}, dan ${cachedVision?.photoSummary || defaultPhotoSafeReply}. Mohon bantuannya untuk diproses laporan gangguannya ya Kak. Terima kasih.`;
 
   const categoryGuidance =
     ticketCategory === 'ubah_data'
@@ -1168,7 +1426,11 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
 
 ATURAN PALING KRUSIAL:
 0. ANTI-HALUSINASI / DILARANG KERAS MENGARANG DATA:
-   - JANGAN PERNAH mengarang, memotong, menyingkat, mengubah, atau menebak password WiFi, nama WiFi/SSID, email, nomor HP, atau ID baru yang TIDAK ADA di DATA PELANGGAN KITA.
+   - JANGAN PERNAH mengarang, memotong, menyingkat, mengubah, atau menebak password WiFi, nama WiFi/SSID, email, nomor HP, atau ID baru yang TIDAK ADA di DATA PELANGGAN KITA.${
+     isRawWaText
+       ? `\n   - ATURAN MUTLAK FORMAT WA MENTAH: Tiket ini memakai teks WA mentah yang sudah dikirim di pesan pembuka paling atas. DILARANG KERAS menyalin, mengetik ulang, atau menyebutkan ulang ID pelanggan, nomor HP/WA, email, nama WiFi/SSID, maupun password/kata sandi di balasan! Jika CS menanyakan atau meminta rincian data (selain konfirmasi "apakah sudah sesuai?" / salam penutup / nomor tiket / penolakan), cukup rujuk ke data atas: "Baik ${csSalutation}, untuk data sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih."`
+       : ''
+   }
    - Jika CS menolak password/WiFi/data (misal terlalu panjang/pendek, minimal 8 maksimal 12 karakter, format ditolak) atau meminta data/password pengganti yang tidak tersedia di DATA PELANGGAN KITA -> WAJIB keluarkan {"action": "escalate", "reason": "penjelasan singkat untuk admin", "text": "", "is_closing": false, "ticket_number": null}.
 1. GAYA BAHASA ON POINT, ANTI-SPAM DATA, & TIDAK AMBIGU:
    - Jawab langsung ke inti (to the point, maksimal 1-2 kalimat ringkas), sopan, alami, dan jelas.
@@ -1243,10 +1505,14 @@ KELUARAN HANYA JSON VALID:
       : ''
   }PESAN CS TERBARU (FOKUS UTAMA — JAWAB PESAN INI SAJA):\n"""\n${latestOnly || incomingMessage.trim()}\n"""`;
 
+  const rawFormatReminder = isRawWaText
+    ? ' INGAT FORMAT WA MENTAH: DILARANG menyalin atau menyebutkan ulang ID pelanggan, nomor HP, email, username/SSID, atau password di balasan! Cukup bilang data sesuai seperti yang sudah dikirimkan di atas ya Kak.'
+    : '';
+
   const userPrompt =
     ticketCategory === 'gangguan'
-      ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala indikator: ${statusIndikatorText} — jika ada foto terlampir utamakan hasil pengamatan warna LED dari foto, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}). DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
-      : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan natural (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'}. Catatan: seluruh rincian pelanggan sudah dikirim di pesan pembuka paling atas, jadi JANGAN spam mengulang nomor telepon/invoice/nominal kecuali CS menanyakannya di pesan terbaru. Jika CS hanya berterima kasih atas data atau meminta maaf atas kendala, cukup balas singkat 1 kalimat (mis. "Oke Kak, terima kasih. Mohon dibantu proses ya Kak."). Abaikan pertanyaan lama di konteks sebelumnya. DILARANG menyebut "pelanggan saya", "nomor saya", "pelanggan tersebut", atau lampu modem. Jika CS sudah menyelesaikan penyesuaian atau menolak dengan alasan jelas, tutup ramah (is_closing: true). Kembalikan format JSON saja.`;
+      ? `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara langsung dan to the point sesuai data terdaftar pelanggan ${ticket.name} (sapa CS dengan "${csSalutation}"). Abaikan pertanyaan lama yang sudah dijawab sebelumnya. Berikan hanya info yang relevan dengan pesan terbaru (kendala indikator: ${statusIndikatorText} — jika ada foto terlampir utamakan hasil pengamatan warna LED dari foto, kontak terdaftar: ${contactInfo}, foto modem: ${photoInfo}).${rawFormatReminder} DILARANG menyebut "pelanggan saya" / "nomor saya" / "kontak saya". Kembalikan format JSON saja.`
+      : `${structuredIncomingPrompt}\n\nTugasmu: FOKUS menjawab "PESAN CS TERBARU" di atas secara singkat dan natural (sapa CS dengan "${csSalutation}") untuk kategori ${ticketCategory === 'ubah_data' ? 'UBAH DATA' : 'FIX BILLING'}. Catatan: seluruh rincian pelanggan sudah dikirim di pesan pembuka paling atas, jadi JANGAN spam mengulang nomor telepon/invoice/nominal kecuali CS menanyakannya di pesan terbaru.${rawFormatReminder} Jika CS hanya berterima kasih atas data atau meminta maaf atas kendala, cukup balas singkat 1 kalimat (mis. "Oke Kak, terima kasih. Mohon dibantu proses ya Kak."). Abaikan pertanyaan lama di konteks sebelumnya. DILARANG menyebut "pelanggan saya", "nomor saya", "pelanggan tersebut", atau lampu modem. Jika CS sudah menyelesaikan penyesuaian atau menolak dengan alasan jelas, tutup ramah (is_closing: true). Kembalikan format JSON saja.`;
 
   try {
     let imageParts = [];
@@ -1472,6 +1738,14 @@ KELUARAN HANYA JSON VALID:
     if (typeof parsed.text === 'string' && parsed.text.trim().startsWith('{') && parsed.text.includes('"action"')) {
       const reparsed = parseAiJsonResponse(parsed.text);
       parsed.text = reparsed?.text ? String(reparsed.text).trim() : defaultSafeReply;
+    }
+
+    if (isRawWaText && !parsed.is_closing && parsed.text) {
+      const copiedToken = detectCopiedRawDataInReply(parsed.text, ticket, latestOnly || incomingMessage);
+      if (copiedToken) {
+        logEvent(`🛡️ [ANTI-SALIN WA MENTAH] AI terdeteksi menyalin/menyebutkan "${copiedToken}" — diganti agar merujuk data di atas.`);
+        parsed.text = buildRawWaSafeReply(csSalutation, ticketCategory);
+      }
     }
 
     return parsed;
@@ -3554,16 +3828,97 @@ async function syncActiveChat(activeTicket) {
       } catch { }
     }
 
+    const turnOffAiModeWithReason = async (reason, eventTitle = 'Mode AI Dimatikan Otomatis (Anti-Spam)') => {
+      const nowIso = new Date().toISOString();
+      console.log(`\n🛑 [MODE AI OFF] ${reason}\n`);
+      await db
+        .from('tickets')
+        .update({
+          mode: 'manual',
+          status: 'needs_admin',
+          ...(multiBotSchemaReady ? { pending_ai_reply: null } : {}),
+          updated_at: nowIso,
+        })
+        .eq('id', activeTicket.id);
+
+      if (!multiBotSchemaReady) {
+        await db.from('ticketing_settings').delete().eq('key', 'pending_ai_reply');
+      }
+
+      await db
+        .from('ticket_events')
+        .insert({
+          ticket_id: activeTicket.id,
+          event_type: 'needs_admin',
+          title: eventTitle,
+          description: reason,
+          creator_name: getRunnerLabel(),
+        })
+        .then(() => undefined, () => undefined);
+
+      activeTicket.mode = 'manual';
+      activeTicket.status = 'needs_admin';
+      lastAnsweredMessage = lastCsMessage;
+      await broadcastTicketEvent('update', activeTicket.id);
+      await notifyWaGroupIfNeeded(activeTicket.id, reason);
+    };
+
     if (
       !alreadyRepliedAfterLastCs &&
       lastCsMessage &&
       lastCsMessage !== lastAnsweredMessage &&
       ['in_conversation', 'needs_admin'].includes(activeTicket.status) &&
-      activeTicket.mode === 'ai' &&
-      (activeTicket.ai_turns || 0) < 12
+      activeTicket.mode === 'ai'
     ) {
+      let outboundHistory = [];
+      try {
+        const { data: outRows } = await db
+          .from('ticket_messages')
+          .select('sender, body, ig_mid, created_at')
+          .eq('ticket_id', activeTicket.id)
+          .eq('direction', 'out')
+          .order('created_at', { ascending: true });
+        outboundHistory = Array.isArray(outRows) ? outRows : [];
+      } catch { }
+
+      let isMonitoring = false;
+      let currentGlobalAiEnabled = globalAiAutoEnabled;
+      let currentMaxAiTurns = maxAiTurnsSetting;
+      try {
+        const { data: liveSettings } = await db
+          .from('ticketing_settings')
+          .select('key, value')
+          .in('key', ['ai_monitoring_enabled', 'ai_auto_enabled', 'max_ai_turns']);
+        if (Array.isArray(liveSettings)) {
+          const monRow = liveSettings.find((r) => r.key === 'ai_monitoring_enabled');
+          if (monRow) isMonitoring = Boolean(monRow.value);
+          const autoRow = liveSettings.find((r) => r.key === 'ai_auto_enabled');
+          if (autoRow && typeof autoRow.value === 'boolean') currentGlobalAiEnabled = autoRow.value;
+          const maxRow = liveSettings.find((r) => r.key === 'max_ai_turns');
+          const parsedMax = Number(maxRow?.value);
+          if (Number.isFinite(parsedMax) && parsedMax > 0) currentMaxAiTurns = parsedMax;
+        }
+      } catch { }
+
+      const preCheckGuard = evaluateOutboundSafetyGuard({
+        outMessages: outboundHistory,
+        proposedText: '',
+        isClosingReply: false,
+        maxAiTurnsSetting: currentMaxAiTurns,
+        globalAiAutoEnabled: currentGlobalAiEnabled,
+      });
+
+      console.log(
+        `📊 [COUNTER CHAT KE CS] Terkirim: ${preCheckGuard.totalOutboundCount}x (AI: ${preCheckGuard.aiOutboundCount}x)`
+      );
+
+      if (preCheckGuard.blocked && (preCheckGuard.code === 'burst_spam' || preCheckGuard.code === 'global_ai_off')) {
+        await turnOffAiModeWithReason(preCheckGuard.reason);
+        return;
+      }
+
       console.log(`\n💬 [PESAN CS MASUK] "${lastCsMessage.slice(0, 90)}..."`);
-      console.log(`🤖 [AI MEMPROSES JAWABAN] Memanggil Nemotron AI...`);
+      console.log(`🤖 [AI MEMPROSES JAWABAN] Memanggil Gemini / Nemotron AI...`);
 
       const aiReply = await generateAIReply(activeTicket, lastCsMessage, latestCsBubble, combinedCsText);
 
@@ -3606,18 +3961,22 @@ async function syncActiveChat(activeTicket) {
       } else if (aiReply && aiReply.text) {
         console.log(`   Draf Balasan AI: "${aiReply.text}"`);
 
-        // Periksa apakah Mode Monitoring Aktif
-        const { data: monSetting } = await db
-          .from('ticketing_settings')
-          .select('value')
-          .eq('key', 'ai_monitoring_enabled')
-          .maybeSingle();
-
-        const isMonitoring = monSetting ? Boolean(monSetting.value) : false;
-
         // Hanya anggap sebagai balasan penutup jika SUDAH ADA nomor tiket atau resolusi valid
         const hasKnownOutcome = Boolean(aiReply.ticket_number) || Boolean(activeTicket.ticket_number);
         const isClosingReply = hasKnownOutcome && Boolean(aiReply.is_closing);
+
+        const postCheckGuard = evaluateOutboundSafetyGuard({
+          outMessages: outboundHistory,
+          proposedText: aiReply.text,
+          isClosingReply,
+          maxAiTurnsSetting: currentMaxAiTurns,
+          globalAiAutoEnabled: currentGlobalAiEnabled,
+        });
+
+        if (postCheckGuard.blocked) {
+          await turnOffAiModeWithReason(postCheckGuard.reason);
+          return;
+        }
 
         if (!isMonitoring && activeTicket.status === 'needs_admin' && !isClosingReply) {
           console.log(`⏸️ [MENUNGGU ADMIN] Tiket masih status needs_admin — AI menahan balasan otomatis sampai Admin menindaklanjuti.\n`);
@@ -3710,7 +4069,9 @@ async function syncActiveChat(activeTicket) {
           await broadcastTicketEvent('update', activeTicket.id);
 
           lastAnsweredMessage = lastCsMessage;
-          console.log(`✅ [AI TERKIRIM] Berhasil membalas ke CS ICONNET: "${aiReply.text}"\n`);
+          console.log(
+            `✅ [AI TERKIRIM #${postCheckGuard.totalOutboundCount + 1}] Berhasil membalas ke CS ICONNET: "${aiReply.text}"\n`
+          );
 
           // Cek apakah percakapan mencapai akhir sesi (closing / nomor tiket keluar / kesimpulan hasil)
           const fallbackOutcome = extractTicketOutcome(lastCsMessage, ticketCategory);
@@ -4479,8 +4840,19 @@ process.on('SIGTERM', cleanup);
 process.on('SIGHUP', cleanup);
 process.on('SIGBREAK', cleanup);
 
-startBotLoop().catch((err) => {
-  releaseProfileLock(getProfileDir());
-  console.error('Fatal bot error:', err);
-  process.exit(1);
-});
+export {
+  buildFirstMessage,
+  buildRawWaSafeReply,
+  detectCopiedRawDataInReply,
+  detectTicketCategory,
+  evaluateOutboundSafetyGuard,
+  isRepetitiveOrForcingReply,
+};
+
+if (process.env.RUNNER_LIBRARY_ONLY !== '1') {
+  startBotLoop().catch((err) => {
+    releaseProfileLock(getProfileDir());
+    console.error('Fatal bot error:', err);
+    process.exit(1);
+  });
+}
