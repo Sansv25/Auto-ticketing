@@ -363,7 +363,7 @@ async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
 
     const token = await cloud.getAccessToken();
     const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/${encodeURIComponent(ticketId)}/notify-wa`;
-    await fetch(endpoint, {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -372,8 +372,12 @@ async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
       ...(escalationReason ? { body: JSON.stringify({ reason: escalationReason }) } : {}),
       signal: AbortSignal.timeout(10000),
     });
-  } catch {
-    // Jangan ganggu proses tiket utama jika notifikasi WA gagal
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      console.warn(`⚠️ [WA NOTIFY] HTTP ${res.status} untuk tiket ${ticketId}: ${errTxt.slice(0, 120)}`);
+    }
+  } catch (err) {
+    console.warn(`⚠️ [WA NOTIFY] Gagal memanggil notify-wa (${ticketId}):`, err?.message || err);
   }
 }
 
@@ -3444,6 +3448,7 @@ async function syncActiveChat(activeTicket) {
         })
         .eq('id', activeTicket.id);
       await broadcastTicketEvent('update', activeTicket.id);
+      await notifyWaGroupIfNeeded(activeTicket.id);
 
       if (!multiBotSchemaReady) {
         await db
