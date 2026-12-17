@@ -435,7 +435,13 @@ function updateStatusLine(text) {
 let lastAnsweredMessage = '';
 
 // Format Pesan Pembuka Standar (Tanpa awalan dan akhiran kata)
+// Jika complaint diawali [RAW_WA_TEXT], kirim teks mentahnya apa adanya ke CS iconnet.here
 function buildFirstMessage(ticket) {
+  const rawComplaint = String(ticket.complaint || '').trim();
+  if (/^\[RAW_WA_TEXT\]/i.test(rawComplaint)) {
+    return rawComplaint.replace(/^\[RAW_WA_TEXT\]\s*\n?/i, '').trim();
+  }
+
   const parts = [];
   parts.push(`ID Pelanggan: ${ticket.customer_id || '-'}`);
   if (ticket.pln_id) parts.push(`ID PLN: ${ticket.pln_id}`);
@@ -1053,7 +1059,7 @@ DATA PELANGGAN KITA:
 - ID Pelanggan: ${ticket.customer_id}
 - No Telepon: ${ticket.phone || '-'}
 - No Telepon Alternatif: ${ticket.alt_phone || 'Tidak Ada'}
-- Keluhan / Permintaan: ${ticket.complaint}
+- Keluhan / Permintaan: ${String(ticket.complaint || '').replace(/^\[RAW_WA_TEXT\]\s*\n?/i, '').trim()}
 - Kondisi Indikator Modem (teks/cache): ${ticketCategory === 'gangguan' ? statusIndikatorText : 'Tidak relevan (bukan gangguan fisik)'}
 - Foto Lampiran: ${hasImages ? 'SUDAH TERKIRIM' : 'BELUM TERSEDIA'}${hasImages && ticketCategory === 'gangguan' ? '\n- ANALISIS FOTO MODEM (WAJIB TELITI & JUJUR): Perhatikan gambar perangkat/modem yang dilampirkan!\n  1) Di "indicator_summary": simpulkan warna lampu indikator LED yang benar-benar terlihat (misal: "lampu indikator LOS menyala merah, lampu POWER hijau").\n  2) Di "photo_summary": bedakan dengan jelas apakah foto hanya menunjukkan bagian DEPAN / lampu indikator modem saja, stiker SN bagian BELAKANG saja, atau keduanya (contoh: "foto lampu indikator modem sudah dilampirkan seperti di atas, namun foto nomor SN tidak terlampir"). Gunakan kesimpulan jujur ini di jawaban "text" jika CS meminta foto SN atau foto modem!' : ''}
 
