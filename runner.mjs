@@ -351,7 +351,7 @@ async function broadcastTicketEvent(action = 'update', ticketId = null) {
   } catch { }
 }
 
-async function notifyWaGroupIfNeeded(ticketId) {
+async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
   if (!ticketId) return;
   try {
     const { data: srcRow } = await db
@@ -365,7 +365,11 @@ async function notifyWaGroupIfNeeded(ticketId) {
     const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/${encodeURIComponent(ticketId)}/notify-wa`;
     await fetch(endpoint, {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(escalationReason ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(escalationReason ? { body: JSON.stringify({ reason: escalationReason }) } : {}),
       signal: AbortSignal.timeout(10000),
     });
   } catch {
@@ -791,7 +795,35 @@ function parseAiJsonResponse(rawText) {
     const parsed = JSON.parse(cleaned);
     if (parsed && typeof parsed === 'object') {
       if (!parsed.action) parsed.action = 'reply';
-      return parsed;
+      if (parsed.action === 'escalate') {
+      const escReason =
+        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
+        'AI membutuhkan tindakan/konfirmasi manual dari Admin karena CS meminta data pengganti atau penyesuaian di luar formulir.';
+      logEvent(`🛡️ [AI ESKALASI] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
+    }
+
+    // Cek Pasca-LLM: Blokir jika AI masih nekad mengarang password/SSID baru
+    const inventedToken = findInventedCredentialsInReply(parsed.text, ticket, adminHistoryText);
+    if (inventedToken) {
+      const escReason = `Sistem Anti-Ngaco memblokir balasan AI karena terdeteksi mengarang nilai "${inventedToken}" yang tidak ada di data tiket. Butuh input manual dari Admin.`;
+      logEvent(`🚫 [ANTI-NGACO] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
+    }
+
+    return parsed;
     }
   } catch { }
   const firstBrace = cleaned.indexOf('{');
@@ -801,7 +833,35 @@ function parseAiJsonResponse(rawText) {
       const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
       if (parsed && typeof parsed === 'object') {
         if (!parsed.action) parsed.action = 'reply';
-        return parsed;
+        if (parsed.action === 'escalate') {
+      const escReason =
+        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
+        'AI membutuhkan tindakan/konfirmasi manual dari Admin karena CS meminta data pengganti atau penyesuaian di luar formulir.';
+      logEvent(`🛡️ [AI ESKALASI] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
+    }
+
+    // Cek Pasca-LLM: Blokir jika AI masih nekad mengarang password/SSID baru
+    const inventedToken = findInventedCredentialsInReply(parsed.text, ticket, adminHistoryText);
+    if (inventedToken) {
+      const escReason = `Sistem Anti-Ngaco memblokir balasan AI karena terdeteksi mengarang nilai "${inventedToken}" yang tidak ada di data tiket. Butuh input manual dari Admin.`;
+      logEvent(`🚫 [ANTI-NGACO] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
+    }
+
+    return parsed;
       }
     } catch { }
   }
@@ -923,6 +983,104 @@ async function callNvidiaBackup({ systemPrompt, userPrompt }) {
   }
 }
 
+// Penjaga Deterministik Anti-Ngaco: deteksi penolakan syarat data/password oleh CS atau permintaan data pengganti
+function detectDeterministicEscalation(incomingText, ticket, ticketCategory) {
+  const raw = String(incomingText || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+
+  // Jangan pernah men-trigger pada prompt konfirmasi ulang biasa ("Apakah sudah sesuai?")
+  const isNormalConfirm =
+    lower.includes('apakah sudah sesuai') ||
+    lower.includes('sudah sesuai?') ||
+    lower.includes('apakah data sudah benar') ||
+    lower.includes('menyetujui perubahan') ||
+    lower.includes('setuju dengan perubahan');
+  if (isNormalConfirm) return null;
+
+  // 1. Syarat panjang/format kata sandi atau nama WiFi ditolak oleh CS
+  const hasPasswordConstraintRejection =
+    /(?:minimal\s+\d+\s+karakter|maksimal\s+\d+\s+karakter|terdiri\s+dari\s+\d+\s+karakter|melebihi\s+(?:batas|maksimal)|terlalu\s+(?:pendek|panjang))/i.test(
+      raw
+    ) ||
+    /(?:kata\s*sandi|password|ssid|nama\s*wi-?fi|email).{0,80}(?:tidak\s*(?:sesuai\s+ketentuan|valid|dapat\s+digunakan|diizinkan|memenuhi)|sudah\s+(?:digunakan|terdaftar)|harus\s+(?:mengandung|kombinasi|berisi|antara)|tidak\s+boleh\s+(?:mengandung|memakai|spasi))/i.test(
+      raw
+    );
+
+  const asksReplacementCredential =
+    /(?:mohon|silakan|dibantu).{0,70}(?:informasikan\s+(?:kembali\s+)?(?:kata\s*sandi|password|nama\s*wifi|ssid|email)(?:\s*(?:baru|lain|pengganti))?|mengganti\s+(?:kata\s*sandi|password|nama\s*wifi)|kata\s*sandi\s+(?:yang\s+baru|lain)|password\s+(?:yang\s+baru|lain))/i.test(
+      raw
+    );
+
+  if (hasPasswordConstraintRejection || (ticketCategory === 'ubah_data' && asksReplacementCredential)) {
+    return 'CS menolak/meminta ulang data perubahan (mis. batas panjang/format password atau WiFi tidak sesuai ketentuan). Butuh input manual dari Admin/pelanggan.';
+  }
+
+  // 2. CS meminta nomor HP/WA namun data tiket benar-benar tidak punya nomor telepon sama sekali
+  const hasPhone = Boolean((ticket.phone || '').trim() || (ticket.alt_phone || '').trim());
+  if (
+    !hasPhone &&
+    /(?:informasikan|kirimkan).{0,40}(?:nomor\s*(?:telepon|telp|hp|wa|whatsapp)|no\.?\s*(?:hp|wa|telp))/i.test(raw)
+  ) {
+    return 'CS meminta nomor WhatsApp/telepon pelanggan, namun data nomor telepon tidak tersedia di tiket.';
+  }
+
+  return null;
+}
+
+// Penjaga Pasca-LLM Anti-Ngaco: blokir balasan AI jika mengarang password/SSID/email baru yang tidak ada di tiket/riwayat admin
+function findInventedCredentialsInReply(replyText, ticket, adminHistoryText = '') {
+  const reply = String(replyText || '').trim();
+  if (!reply) return null;
+
+  const allowedSource = [
+    ticket.complaint,
+    ticket.customer_id,
+    ticket.pln_id,
+    ticket.phone,
+    ticket.alt_phone,
+    ticket.email,
+    ticket.address,
+    ticket.name,
+    adminHistoryText,
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .toLowerCase();
+  const allowedTokens = new Set(
+    allowedSource
+      .split(/[\s:,;"'`()\[\]{}]+/)
+      .map((t) => t.replace(/[.,!?]+$/, '').trim())
+      .filter(Boolean)
+  );
+
+  const stopWords = new Set([
+    'terdaftar', 'sesuai', 'pelanggan', 'adalah', 'berikut', 'mohon', 'sudah',
+    'tetap', 'sama', 'dengan', 'menjadi', 'untuk', 'kakak', 'terima', 'kasih',
+    'masih', 'belum', 'tidak', 'perubahan', 'katasandi', 'password', 'sandi',
+    'wifi', 'ssid', 'email', 'nomor', 'proses', 'diproses', 'bantu', 'dibantu',
+    'karakter', 'baru', 'lama', 'ya', 'kak', 'di', 'ke',
+  ]);
+
+  const patterns = [
+    /(?:password|kata\s*sandi|sandi|pw|ssid|nama\s*wi-?fi|username)(?:\s+yang)?(?:\s+baru)?(?:\s+(?:kami\s+)?(?:ubah|ganti|ubah\s+menjadi|diganti\s+menjadi|menjadi|adalah|yaitu))?\s*[:=-]\s*["'`]?([A-Za-z0-9@#$_.\-!]{4,32})["'`]?/gi,
+    /(?:diubah|ubah|diganti|ganti)\s+menjadi\s*[:=-]?\s*["'`]?([A-Za-z0-9@#$_.\-!]{4,32})["'`]?/gi,
+  ];
+
+  for (const re of patterns) {
+    for (const match of reply.matchAll(re)) {
+      const candidate = String(match[1] || '').trim().replace(/[.,;:!?]+$/, '');
+      if (!candidate || candidate.length < 4) continue;
+      const lowerCand = candidate.toLowerCase();
+      if (stopWords.has(lowerCand)) continue;
+      if (!allowedTokens.has(lowerCand)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
 // Otak AI: Gemini Flash Utama (+ Vision Warna Indikator & Jenis Foto Modem) dengan Backup NVIDIA Nemotron
 async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '', fullConversationText = '') {
   const ticketCategory = detectTicketCategory(ticket.complaint);
@@ -964,6 +1122,33 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
       ticket_number: null,
     };
   }
+
+  // Penjaga Deterministik Anti-Ngaco: langsung tahan ke admin bila CS menolak syarat password/data atau minta pengganti
+  const latestEscalationReason = detectDeterministicEscalation(latestOnly || incomingMessage, ticket, ticketCategory);
+  if (latestEscalationReason) {
+    logEvent(`🛡️ [ANTI-NGACO] Eskalasi ke Admin: ${latestEscalationReason}`);
+    return {
+      action: 'escalate',
+      reason: latestEscalationReason,
+      text: '',
+      is_closing: false,
+      ticket_number: null,
+    };
+  }
+
+  // Ambil riwayat balasan manual Admin sebelumnya agar koreksi Admin diakui sebagai sumber data valid
+  let adminHistoryText = '';
+  try {
+    const { data: adminMsgs } = await db
+      .from('ticket_messages')
+      .select('body')
+      .eq('ticket_id', ticket.id)
+      .eq('direction', 'out')
+      .eq('sender', 'admin');
+    if (Array.isArray(adminMsgs)) {
+      adminHistoryText = adminMsgs.map((m) => m.body || '').filter(Boolean).join('\n');
+    }
+  } catch { }
 
   const contactInfo = ticket.alt_phone
     ? `nomor alternatif di ${ticket.alt_phone} dan nomor WhatsApp di ${ticket.phone || '-'}`
@@ -1031,6 +1216,9 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
   const prompt = `Kamu sedang chat ke Customer Service (CS) ICONNET untuk melaporkan/menindaklanjuti kendala layanan pelanggan atas nama "${ticket.name}".
 
 ATURAN PALING KRUSIAL:
+0. ANTI-HALUSINASI / DILARANG KERAS MENGARANG DATA:
+   - JANGAN PERNAH mengarang, memotong, menyingkat, mengubah, atau menebak password WiFi, nama WiFi/SSID, email, nomor HP, atau ID baru yang TIDAK ADA di DATA PELANGGAN KITA.
+   - Jika CS menolak password/WiFi/data (misal terlalu panjang/pendek, minimal 8 maksimal 12 karakter, format ditolak) atau meminta data/password pengganti yang tidak tersedia di DATA PELANGGAN KITA -> WAJIB keluarkan {"action": "escalate", "reason": "penjelasan singkat untuk admin", "text": "", "is_closing": false, "ticket_number": null}.
 1. GAYA BAHASA ON POINT, ANTI-SPAM DATA, & TIDAK AMBIGU:
    - Jawab langsung ke inti (to the point, maksimal 1-2 kalimat ringkas), sopan, alami, dan jelas.
    - DILARANG SPAM / MENGULANG DATA: Data pelanggan (ID, invoice, nominal, tanggal bayar, nomor WA) SUDAH dikirim lengkap di chat pembuka paling atas dan sudah dibaca CS. JANGAN mengulang nomor invoice, nominal, tanggal bayar, atau nomor telepon lagi KECUALI CS secara eksplisit menanyakannya!
@@ -1065,8 +1253,9 @@ DATA PELANGGAN KITA:
 
 KELUARAN HANYA JSON VALID:
 {
-  "action": "reply",
-  "text": "isi balasan ke CS",
+  "action": "reply" | "escalate",
+  "reason": "isi alasan singkat jika action=escalate, selain itu null",
+  "text": "isi balasan ke CS (kosongkan jika action=escalate)",
   "ticket_number": null,
   "is_closing": false,
   "indicator_summary": null,
@@ -1299,6 +1488,34 @@ KELUARAN HANYA JSON VALID:
       if (!hasOfficialCode) {
         parsed.ticket_number = null;
       }
+    }
+
+    if (parsed.action === 'escalate') {
+      const escReason =
+        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
+        'AI membutuhkan tindakan/konfirmasi manual dari Admin karena CS meminta data pengganti atau penyesuaian di luar formulir.';
+      logEvent(`🛡️ [AI ESKALASI] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
+    }
+
+    // Cek Pasca-LLM: Blokir jika AI masih nekad mengarang password/SSID baru
+    const inventedToken = findInventedCredentialsInReply(parsed.text, ticket, adminHistoryText);
+    if (inventedToken) {
+      const escReason = `Sistem Anti-Ngaco memblokir balasan AI karena terdeteksi mengarang nilai "${inventedToken}" yang tidak ada di data tiket. Butuh input manual dari Admin.`;
+      logEvent(`🚫 [ANTI-NGACO] ${escReason}`);
+      return {
+        action: 'escalate',
+        reason: escReason,
+        text: '',
+        is_closing: false,
+        ticket_number: null,
+      };
     }
 
     return parsed;
@@ -3393,7 +3610,43 @@ async function syncActiveChat(activeTicket) {
 
       const aiReply = await generateAIReply(activeTicket, lastCsMessage, latestCsBubble, combinedCsText);
 
-      if (aiReply && aiReply.text) {
+      if (aiReply && aiReply.action === 'escalate') {
+        const nowIso = new Date().toISOString();
+        const escalationReason =
+          aiReply.reason ||
+          'CS meminta data baru atau menolak syarat data di formulir. Butuh tindakan manual dari Admin.';
+
+        console.log(`\n🛑 [BUTUH ADMIN / ANTI-NGACO] ${escalationReason}\n`);
+
+        await db
+          .from('tickets')
+          .update({
+            status: 'needs_admin',
+            ...(multiBotSchemaReady ? { pending_ai_reply: null } : {}),
+            updated_at: nowIso,
+          })
+          .eq('id', activeTicket.id);
+
+        if (!multiBotSchemaReady) {
+          await db.from('ticketing_settings').delete().eq('key', 'pending_ai_reply');
+        }
+
+        await db
+          .from('ticket_events')
+          .insert({
+            ticket_id: activeTicket.id,
+            event_type: 'needs_admin',
+            title: 'Butuh Tindakan Admin (Anti-Ngaco)',
+            description: escalationReason,
+            creator_name: getRunnerLabel(),
+          })
+          .then(() => undefined, () => undefined);
+
+        activeTicket.status = 'needs_admin';
+        lastAnsweredMessage = lastCsMessage;
+        await broadcastTicketEvent('update', activeTicket.id);
+        await notifyWaGroupIfNeeded(activeTicket.id, escalationReason);
+      } else if (aiReply && aiReply.text) {
         console.log(`   Draf Balasan AI: "${aiReply.text}"`);
 
         // Periksa apakah Mode Monitoring Aktif
@@ -3409,7 +3662,10 @@ async function syncActiveChat(activeTicket) {
         const hasKnownOutcome = Boolean(aiReply.ticket_number) || Boolean(activeTicket.ticket_number);
         const isClosingReply = hasKnownOutcome && Boolean(aiReply.is_closing);
 
-        if (isMonitoring && !isClosingReply) {
+        if (!isMonitoring && activeTicket.status === 'needs_admin' && !isClosingReply) {
+          console.log(`⏸️ [MENUNGGU ADMIN] Tiket masih status needs_admin — AI menahan balasan otomatis sampai Admin menindaklanjuti.\n`);
+          lastAnsweredMessage = lastCsMessage;
+        } else if (isMonitoring && !isClosingReply) {
           const isDraftUpdate = activeTicket.status === 'needs_admin';
           if (isDraftUpdate) {
             console.log(`🔄 [DRAF AI DIPERBARUI] Mendeteksi pesan/pertanyaan baru dari CS, draf balasan AI berhasil diperbarui otomatis!\n`);
