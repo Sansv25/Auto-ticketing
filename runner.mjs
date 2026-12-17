@@ -351,6 +351,28 @@ async function broadcastTicketEvent(action = 'update', ticketId = null) {
   } catch { }
 }
 
+async function notifyWaGroupIfNeeded(ticketId) {
+  if (!ticketId) return;
+  try {
+    const { data: srcRow } = await db
+      .from('ticketing_settings')
+      .select('value')
+      .eq('key', `wa_group_ticket_source_${ticketId}`)
+      .maybeSingle();
+    if (!srcRow?.value?.groupJid) return;
+
+    const token = await cloud.getAccessToken();
+    const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/${encodeURIComponent(ticketId)}/notify-wa`;
+    await fetch(endpoint, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    // Jangan ganggu proses tiket utama jika notifikasi WA gagal
+  }
+}
+
 // Utilitas Logging Bersih & Anti-Spam
 const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let spinnerIdx = 0;
@@ -3148,6 +3170,7 @@ async function syncActiveChat(activeTicket) {
         })
         .eq('id', activeTicket.id);
       await broadcastTicketEvent('update', activeTicket.id);
+      await notifyWaGroupIfNeeded(activeTicket.id);
 
       if (!multiBotSchemaReady) {
         await db
@@ -3301,6 +3324,7 @@ async function syncActiveChat(activeTicket) {
         })
         .eq('id', activeTicket.id);
       await broadcastTicketEvent('update', activeTicket.id);
+      await notifyWaGroupIfNeeded(activeTicket.id);
 
       if (!multiBotSchemaReady) {
         await db
@@ -3496,6 +3520,9 @@ async function syncActiveChat(activeTicket) {
               .from('tickets')
               .update({ ticket_number: detectedOutcome })
               .eq('id', activeTicket.id);
+            if (!isClosing) {
+              await notifyWaGroupIfNeeded(activeTicket.id);
+            }
           }
 
           if (isClosing) {
@@ -3516,6 +3543,7 @@ async function syncActiveChat(activeTicket) {
                 ...(multiBotSchemaReady ? { pending_ai_reply: null } : {}),
               })
               .eq('id', activeTicket.id);
+            await notifyWaGroupIfNeeded(activeTicket.id);
 
             if (!multiBotSchemaReady) {
               await db
