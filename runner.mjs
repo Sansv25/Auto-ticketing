@@ -795,35 +795,7 @@ function parseAiJsonResponse(rawText) {
     const parsed = JSON.parse(cleaned);
     if (parsed && typeof parsed === 'object') {
       if (!parsed.action) parsed.action = 'reply';
-      if (parsed.action === 'escalate') {
-      const escReason =
-        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
-        'AI membutuhkan tindakan/konfirmasi manual dari Admin karena CS meminta data pengganti atau penyesuaian di luar formulir.';
-      logEvent(`🛡️ [AI ESKALASI] ${escReason}`);
-      return {
-        action: 'escalate',
-        reason: escReason,
-        text: '',
-        is_closing: false,
-        ticket_number: null,
-      };
-    }
-
-    // Cek Pasca-LLM: Blokir jika AI masih nekad mengarang password/SSID baru
-    const inventedToken = findInventedCredentialsInReply(parsed.text, ticket, adminHistoryText);
-    if (inventedToken) {
-      const escReason = `Sistem Anti-Ngaco memblokir balasan AI karena terdeteksi mengarang nilai "${inventedToken}" yang tidak ada di data tiket. Butuh input manual dari Admin.`;
-      logEvent(`🚫 [ANTI-NGACO] ${escReason}`);
-      return {
-        action: 'escalate',
-        reason: escReason,
-        text: '',
-        is_closing: false,
-        ticket_number: null,
-      };
-    }
-
-    return parsed;
+      return parsed;
     }
   } catch { }
   const firstBrace = cleaned.indexOf('{');
@@ -833,37 +805,12 @@ function parseAiJsonResponse(rawText) {
       const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
       if (parsed && typeof parsed === 'object') {
         if (!parsed.action) parsed.action = 'reply';
-        if (parsed.action === 'escalate') {
-      const escReason =
-        (typeof parsed.reason === 'string' && parsed.reason.trim()) ||
-        'AI membutuhkan tindakan/konfirmasi manual dari Admin karena CS meminta data pengganti atau penyesuaian di luar formulir.';
-      logEvent(`🛡️ [AI ESKALASI] ${escReason}`);
-      return {
-        action: 'escalate',
-        reason: escReason,
-        text: '',
-        is_closing: false,
-        ticket_number: null,
-      };
-    }
-
-    // Cek Pasca-LLM: Blokir jika AI masih nekad mengarang password/SSID baru
-    const inventedToken = findInventedCredentialsInReply(parsed.text, ticket, adminHistoryText);
-    if (inventedToken) {
-      const escReason = `Sistem Anti-Ngaco memblokir balasan AI karena terdeteksi mengarang nilai "${inventedToken}" yang tidak ada di data tiket. Butuh input manual dari Admin.`;
-      logEvent(`🚫 [ANTI-NGACO] ${escReason}`);
-      return {
-        action: 'escalate',
-        reason: escReason,
-        text: '',
-        is_closing: false,
-        ticket_number: null,
-      };
-    }
-
-    return parsed;
+        return parsed;
       }
     } catch { }
+  }
+  if (cleaned.startsWith('{') && cleaned.includes('"text"')) {
+    return null;
   }
   return { action: 'reply', text: cleaned, is_closing: false, ticket_number: null };
 }
@@ -1516,6 +1463,11 @@ KELUARAN HANYA JSON VALID:
         is_closing: false,
         ticket_number: null,
       };
+    }
+
+    if (typeof parsed.text === 'string' && parsed.text.trim().startsWith('{') && parsed.text.includes('"action"')) {
+      const reparsed = parseAiJsonResponse(parsed.text);
+      parsed.text = reparsed?.text ? String(reparsed.text).trim() : defaultSafeReply;
     }
 
     return parsed;
