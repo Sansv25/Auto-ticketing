@@ -2284,14 +2284,27 @@ async function dispatchTicket(ticket) {
     await db.from('tickets').update(updatePayload).eq('id', ticket.id);
     await broadcastTicketEvent('update', ticket.id);
 
-    const { error: insertMsgErr } = await db.from('ticket_messages').insert({
-      ticket_id: ticket.id,
-      direction: 'out',
-      sender: 'admin',
-      body: messageText,
-    });
-    if (insertMsgErr) {
-      console.warn('   ⚠️ Gagal mencatat pesan pembuka ke database Neon:', insertMsgErr.message);
+    const { data: existingOutCheck } = await db
+      .from('ticket_messages')
+      .select('id')
+      .eq('ticket_id', ticket.id)
+      .eq('direction', 'out')
+      .limit(1);
+
+    if (!existingOutCheck || existingOutCheck.length === 0) {
+      const { error: insertMsgErr } = await db.from('ticket_messages').insert({
+        ticket_id: ticket.id,
+        direction: 'out',
+        sender: 'admin',
+        body: messageText,
+      });
+      if (insertMsgErr) {
+        console.warn('   ⚠️ Gagal mencatat pesan pembuka ke database Neon:', insertMsgErr.message);
+      } else {
+        openingConfirmedTicketIds.add(ticket.id);
+      }
+    } else {
+      openingConfirmedTicketIds.add(ticket.id);
     }
 
     console.log(`✅ [SUKSES] Tiket "${ticket.name}" kini berstatus SEDANG BERJALAN di Instagram!\n`);
@@ -2768,6 +2781,27 @@ async function scrapeRawThreadMessages(page) {
   });
 }
 
+function normalizeOutboundForDedup(text) {
+  return String(text || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isKnownOutboundText(candidateText, outNormSet) {
+  const norm = normalizeOutboundForDedup(candidateText);
+  if (!norm) return true;
+  if (outNormSet.has(norm)) return true;
+  for (const existing of outNormSet) {
+    if (!existing) continue;
+    if (existing.length >= 40 && norm.length >= 40) {
+      if (existing.includes(norm) || norm.includes(existing)) return true;
+    }
+  }
+  return false;
+}
+
 async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
   if (!messages || messages.length === 0 || !activeTicket) {
     return { csBubbles: [], openingMsgIndex: -1 };
@@ -2783,7 +2817,8 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
       (text.includes('ID Pelanggan') ||
         text.includes('Nama Pelanggan') ||
         text.includes('Keluhan:') ||
-        text.includes('izin melaporkan'));
+        text.includes('izin melaporkan') ||
+        (activeTicket.customer_id && text.includes(activeTicket.customer_id)));
     if (isOpeningReportShape) {
       if (activeTicket.customer_id && text.includes(activeTicket.customer_id)) {
         openingMsgIndex = i;
@@ -2795,18 +2830,39 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     }
   }
 
-  const { data: ticketDbMsgs } = await db
+  const { data: ticketDbMsgs, error: dbMsgsErr } = await db
     .from('ticket_messages')
     .select('direction, body')
     .eq('ticket_id', activeTicket.id)
     .order('created_at', { ascending: true });
 
+  if (dbMsgsErr || !Array.isArray(ticketDbMsgs)) {
+    console.warn('⚠️ [SYNC CHAT] Gagal membaca riwayat chat dari Neon DB (menunda siklus sinkronisasi agar tidak duplikat):', dbMsgsErr?.message || 'data kosong');
+    return {
+      csBubbles: [],
+      unansweredCsBubbles: [],
+      openingMsgIndex: -1,
+      hasOutAfterLastCs: true,
+      dbReadFailed: true,
+    };
+  }
+
   const outBodies = new Set(
-    (ticketDbMsgs || [])
+    ticketDbMsgs
       .filter((m) => m.direction === 'out')
       .map((o) => (o.body || '').replace(/\s+/g, ' ').trim())
       .filter(Boolean)
   );
+  const outNormSet = new Set(
+    ticketDbMsgs
+      .filter((m) => m.direction === 'out')
+      .map((o) => normalizeOutboundForDedup(o.body))
+      .filter(Boolean)
+  );
+  const firstMsgNorm = normalizeOutboundForDedup(buildFirstMessage(activeTicket));
+  if (firstMsgNorm) {
+    outNormSet.add(firstMsgNorm);
+  }
 
   let startIndex = openingMsgIndex + 1;
 
@@ -3007,7 +3063,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     if (item.direction === 'out') {
       hasOutAfterLastCs = true;
       unansweredCsBubbles = [];
-      if (options.syncManualOut !== false && !outBodies.has(normM)) {
+      if (options.syncManualOut !== false && !outBodies.has(normM) && !isKnownOutboundText(normM, outNormSet)) {
         console.log(`\n💬 [SYNC IG MANUAL] Pesan manual admin dari Instagram terdeteksi: "${m}"`);
         const { error: manualOutErr } = await db.from('ticket_messages').insert({
           ticket_id: activeTicket.id,
@@ -3020,13 +3076,16 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
           console.warn('   ⚠️ Gagal mencatat pesan manual IG ke database Neon:', manualOutErr.message);
         } else {
           outBodies.add(normM);
+          outNormSet.add(normalizeOutboundForDedup(normM));
           await broadcastTicketEvent('update', activeTicket.id);
         }
+      } else {
+        outBodies.add(normM);
       }
       continue;
     }
 
-    if (outBodies.has(normM)) continue;
+    if (outBodies.has(normM) || isKnownOutboundText(normM, outNormSet)) continue;
     const isCsConfirmationBubble =
       lowerPre.includes('berikut data') ||
       lowerPre.includes('kami pastikan') ||
@@ -3494,17 +3553,19 @@ async function syncActiveChat(activeTicket) {
     let messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
 
-    let { csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex } = await extractTicketCsBubbles(messages, activeTicket, {
+    let { csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex, dbReadFailed } = await extractTicketCsBubbles(messages, activeTicket, {
       syncManualOut: true,
       requireOpeningIndex: true,
     });
+    if (dbReadFailed) return;
 
     if (openingMsgIndex === -1 && activeTicket.customer_id) {
       messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 4);
-      ({ csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex } = await extractTicketCsBubbles(messages, activeTicket, {
+      ({ csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex, dbReadFailed } = await extractTicketCsBubbles(messages, activeTicket, {
         syncManualOut: true,
         requireOpeningIndex: true,
       }));
+      if (dbReadFailed) return;
     }
 
     if (csBubbles.length === 0) return;
@@ -3550,12 +3611,13 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n🎉 [TIKET RESMI DIDAPATKAN] Tiket "${activeTicket.name}" mendapatkan nomor tiket resmi: ${confirmedNumber}`);
 
       // Cek apakah kita BENAR-BENAR sudah pernah mengirimkan salam penutup akhir (JANGAN cocokkan "terima kasih" dari jawaban tengah!)
-      const { data: outMsgs } = await db
+      const { data: outMsgs, error: outMsgsErr } = await db
         .from('ticket_messages')
         .select('body, ig_mid, created_at')
         .eq('ticket_id', activeTicket.id)
         .eq('direction', 'out')
         .order('created_at', { ascending: true });
+      if (outMsgsErr || !Array.isArray(outMsgs)) return;
 
       const closingMsgRow = (outMsgs || [])
         .slice()
@@ -3660,11 +3722,12 @@ async function syncActiveChat(activeTicket) {
       console.log(`\n📌 [RESOLUSI NON-TIKET] Terdeteksi status khusus: "${directOutcome.value}"`);
 
       // Cek apakah kita BENAR-BENAR sudah mengirim ucapan penutup resolusi (JANGAN cocokkan "terima kasih" biasa!)
-      const { data: outMsgs } = await db
+      const { data: outMsgs, error: outResErr } = await db
         .from('ticket_messages')
         .select('body, ig_mid')
         .eq('ticket_id', activeTicket.id)
         .eq('direction', 'out');
+      if (outResErr || !Array.isArray(outMsgs)) return;
 
       const hasSentAck = (outMsgs || []).some(
         (m) =>
@@ -3823,16 +3886,21 @@ async function syncActiveChat(activeTicket) {
     let alreadyRepliedAfterLastCs = hasOutAfterLastCs;
     if (!alreadyRepliedAfterLastCs) {
       try {
-        const { data: latestDbMsgs } = await db
+        const { data: latestDbMsgs, error: latestDbErr } = await db
           .from('ticket_messages')
           .select('direction')
           .eq('ticket_id', activeTicket.id)
           .order('created_at', { ascending: false })
           .limit(1);
+        if (latestDbErr || !Array.isArray(latestDbMsgs)) {
+          return;
+        }
         if (latestDbMsgs?.[0]?.direction === 'out') {
           alreadyRepliedAfterLastCs = true;
         }
-      } catch { }
+      } catch {
+        return;
+      }
     }
 
     const turnOffAiModeWithReason = async (reason, eventTitle = 'Mode AI Dimatikan Otomatis (Anti-Spam)') => {
@@ -3879,14 +3947,20 @@ async function syncActiveChat(activeTicket) {
     ) {
       let outboundHistory = [];
       try {
-        const { data: outRows } = await db
+        const { data: outRows, error: outRowsErr } = await db
           .from('ticket_messages')
           .select('sender, body, ig_mid, created_at')
           .eq('ticket_id', activeTicket.id)
           .eq('direction', 'out')
           .order('created_at', { ascending: true });
-        outboundHistory = Array.isArray(outRows) ? outRows : [];
-      } catch { }
+        if (outRowsErr || !Array.isArray(outRows)) {
+          console.warn('⚠️ [COUNTER CHAT] Gagal membaca riwayat chat keluar (menunda balasan AI 1 siklus):', outRowsErr?.message || 'data kosong');
+          return;
+        }
+        outboundHistory = outRows;
+      } catch {
+        return;
+      }
 
       let isMonitoring = false;
       let currentGlobalAiEnabled = globalAiAutoEnabled;
@@ -4562,17 +4636,28 @@ async function checkAndTriggerDailyAttendanceRecap() {
   }
 }
 
+const openingConfirmedTicketIds = new Set();
+
 // Pastikan tiket yang sedang berjalan (misal setelah device restart/nyala lagi) benar-benar sudah mengirim pesan pembuka
 async function ensureOpeningMessageSent(activeTicket) {
+  if (!activeTicket?.id) return false;
+  if (openingConfirmedTicketIds.has(activeTicket.id)) return false;
+
   try {
-    const { data: existingOut } = await db
+    const { data: existingOut, error: existingErr } = await db
       .from('ticket_messages')
       .select('id')
       .eq('ticket_id', activeTicket.id)
       .eq('direction', 'out')
       .limit(1);
 
-    if (existingOut && existingOut.length > 0) {
+    if (existingErr || !Array.isArray(existingOut)) {
+      console.warn('⚠️ [RESUME TIKET] Gagal memeriksa riwayat pesan pembuka (menunda agar tidak duplikat):', existingErr?.message || 'data kosong');
+      return false;
+    }
+
+    if (existingOut.length > 0) {
+      openingConfirmedTicketIds.add(activeTicket.id);
       return false; // Sudah pernah dikirim, lanjutkan sinkronisasi chat biasa
     }
 
@@ -4587,12 +4672,25 @@ async function ensureOpeningMessageSent(activeTicket) {
     }, activeTicket.customer_id);
 
     if (alreadyInIg) {
+      const { data: recheckOut, error: recheckErr } = await db
+        .from('ticket_messages')
+        .select('id')
+        .eq('ticket_id', activeTicket.id)
+        .eq('direction', 'out')
+        .limit(1);
+      if (recheckErr || !Array.isArray(recheckOut)) return false;
+      if (recheckOut.length > 0) {
+        openingConfirmedTicketIds.add(activeTicket.id);
+        return false;
+      }
+
       await db.from('ticket_messages').insert({
         ticket_id: activeTicket.id,
         direction: 'out',
         sender: 'admin',
         body: buildFirstMessage(activeTicket),
       });
+      openingConfirmedTicketIds.add(activeTicket.id);
       return false;
     }
 
@@ -4853,7 +4951,9 @@ export {
   detectCopiedRawDataInReply,
   detectTicketCategory,
   evaluateOutboundSafetyGuard,
+  isKnownOutboundText,
   isRepetitiveOrForcingReply,
+  normalizeOutboundForDedup,
 };
 
 if (process.env.RUNNER_LIBRARY_ONLY !== '1') {
@@ -4863,4 +4963,3 @@ if (process.env.RUNNER_LIBRARY_ONLY !== '1') {
     process.exit(1);
   });
 }
-``
