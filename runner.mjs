@@ -1161,14 +1161,15 @@ function normalizeOutboundForCompare(text) {
 
 /** Detect if a proposed reply repeats or forces the same request sent previously. */
 function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
+  if (!Array.isArray(previousTexts) || previousTexts.length < 2) {
+    return false;
+  }
   const normProposed = normalizeOutboundForCompare(proposedText);
   if (!normProposed || normProposed.length < 16) return false;
   const propTokens = new Set(normProposed.split(' ').filter((w) => w.length >= 3));
 
   const isForcingFdbOrProcess = (norm) =>
-    /(?:buatkan\s+tiket\s+fdb|proses\s+lebih\s+lanjut|sinkron(?:kan)?\s+status\s+pembayaran|mohon\s+dibantu\s+proses)/.test(
-      norm
-    );
+    /(?:buatkan\s+tiket\s+fdb|sinkron(?:kan)?\s+status\s+pembayaran)/.test(norm);
 
   let consecutiveForcingCount = 0;
   for (let i = previousTexts.length - 1; i >= 0; i--) {
@@ -1182,16 +1183,14 @@ function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
     return true;
   }
 
+  let matchCount = 0;
   for (const prev of previousTexts.slice(-3)) {
     const normPrev = normalizeOutboundForCompare(prev);
     if (!normPrev) continue;
-    if (normProposed === normPrev) return true;
-    if (
-      normProposed.length >= 35 &&
-      normPrev.length >= 35 &&
-      (normProposed.includes(normPrev.slice(0, 35)) || normPrev.includes(normProposed.slice(0, 35)))
-    ) {
-      return true;
+    if (normProposed === normPrev) {
+      matchCount++;
+      if (matchCount >= 2 || previousTexts.length >= 2) return true;
+      continue;
     }
     const prevTokens = new Set(normPrev.split(' ').filter((w) => w.length >= 3));
     if (propTokens.size >= 5 && prevTokens.size >= 5) {
@@ -1200,10 +1199,12 @@ function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
         if (prevTokens.has(t)) overlap++;
       }
       const jaccard = overlap / (propTokens.size + prevTokens.size - overlap);
-      if (jaccard >= 0.72) return true;
+      if (jaccard >= 0.8) {
+        matchCount++;
+      }
     }
   }
-  return false;
+  return matchCount >= 2;
 }
 
 /** Count outbound chats to CS and stop AI automatically on high volume, burst, or repetitive spam. */
@@ -1255,6 +1256,8 @@ function evaluateOutboundSafetyGuard({
   if (
     !isClosingReply &&
     proposedText &&
+    aiOutboundCount >= 2 &&
+    totalOutboundCount >= 3 &&
     isRepetitiveOrForcingReply(
       proposedText,
       aiMessages.map((m) => m?.body || '')
@@ -1388,7 +1391,9 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
     .replace(/\[KATEGORI:[^\]]+\]\s*/gi, '')
     .trim();
 
-  const defaultSafeReply = isRawWaText
+  const strictRawNonCopy = isRawWaText && ticketCategory === 'ubah_data';
+
+  const defaultSafeReply = strictRawNonCopy
     ? buildRawWaSafeReply(csSalutation, ticketCategory)
     : ticketCategory === 'ubah_data'
     ? `Baik ${csSalutation}, mohon bantuannya untuk proses perubahan data pelanggan sesuai rincian (${cleanComplaintForReply || 'perubahan data'}). Untuk ${contactInfo}. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih.`
@@ -1427,8 +1432,10 @@ async function generateAIReply(ticket, incomingMessage, latestIncomingBubble = '
 ATURAN PALING KRUSIAL:
 0. ANTI-HALUSINASI / DILARANG KERAS MENGARANG DATA:
    - JANGAN PERNAH mengarang, memotong, menyingkat, mengubah, atau menebak password WiFi, nama WiFi/SSID, email, nomor HP, atau ID baru yang TIDAK ADA di DATA PELANGGAN KITA.${
-     isRawWaText
-       ? `\n   - ATURAN MUTLAK FORMAT WA MENTAH: Tiket ini memakai teks WA mentah yang sudah dikirim di pesan pembuka paling atas. DILARANG KERAS menyalin, mengetik ulang, atau menyebutkan ulang ID pelanggan, nomor HP/WA, email, nama WiFi/SSID, maupun password/kata sandi di balasan! Jika CS menanyakan atau meminta rincian data (selain konfirmasi "apakah sudah sesuai?" / salam penutup / nomor tiket / penolakan), cukup rujuk ke data atas: "Baik ${csSalutation}, untuk data sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih."`
+     strictRawNonCopy
+       ? `\n   - ATURAN MUTLAK FORMAT WA MENTAH (UBAH DATA): Tiket ini memakai teks WA mentah yang sudah dikirim di pesan pembuka paling atas. DILARANG KERAS menyalin, mengetik ulang, atau menyebutkan ulang ID pelanggan, nomor HP/WA, email, nama WiFi/SSID, maupun password/kata sandi di balasan! Jika CS menanyakan atau meminta rincian data (selain konfirmasi "apakah sudah sesuai?" / salam penutup / nomor tiket / penolakan), cukup rujuk ke data atas: "Baik ${csSalutation}, untuk data perubahan sesuai seperti yang sudah dikirimkan di atas ya Kak. Mohon dibantu proses lebih lanjut ya Kak. Terima kasih."`
+       : isRawWaText
+       ? `\n   - CATATAN FORMAT WA MENTAH: Data lengkap pelanggan sudah dikirim mentah di pesan pembuka paling atas, jadi JANGAN menyalin ulang data jika hanya sapaan awal CS; namun tetap jawab spesifik jika CS meminta foto modem/SN atau nomor alternatif.`
        : ''
    }
    - Jika CS menolak password/WiFi/data (misal terlalu panjang/pendek, minimal 8 maksimal 12 karakter, format ditolak) atau meminta data/password pengganti yang tidak tersedia di DATA PELANGGAN KITA -> WAJIB keluarkan {"action": "escalate", "reason": "penjelasan singkat untuk admin", "text": "", "is_closing": false, "ticket_number": null}.
@@ -1505,8 +1512,8 @@ KELUARAN HANYA JSON VALID:
       : ''
   }PESAN CS TERBARU (FOKUS UTAMA — JAWAB PESAN INI SAJA):\n"""\n${latestOnly || incomingMessage.trim()}\n"""`;
 
-  const rawFormatReminder = isRawWaText
-    ? ' INGAT FORMAT WA MENTAH: DILARANG menyalin atau menyebutkan ulang ID pelanggan, nomor HP, email, username/SSID, atau password di balasan! Cukup bilang data sesuai seperti yang sudah dikirimkan di atas ya Kak.'
+  const rawFormatReminder = strictRawNonCopy
+    ? ' INGAT FORMAT WA MENTAH UBAH DATA: DILARANG menyalin atau menyebutkan ulang ID pelanggan, nomor HP, email, username/SSID, atau password di balasan! Cukup bilang data perubahan sesuai seperti yang sudah dikirimkan di atas ya Kak.'
     : '';
 
   const userPrompt =
@@ -1740,7 +1747,7 @@ KELUARAN HANYA JSON VALID:
       parsed.text = reparsed?.text ? String(reparsed.text).trim() : defaultSafeReply;
     }
 
-    if (isRawWaText && !parsed.is_closing && parsed.text) {
+    if (strictRawNonCopy && !parsed.is_closing && parsed.text) {
       const copiedToken = detectCopiedRawDataInReply(parsed.text, ticket, latestOnly || incomingMessage);
       if (copiedToken) {
         logEvent(`🛡️ [ANTI-SALIN WA MENTAH] AI terdeteksi menyalin/menyebutkan "${copiedToken}" — diganti agar merujuk data di atas.`);
@@ -4856,3 +4863,4 @@ if (process.env.RUNNER_LIBRARY_ONLY !== '1') {
     process.exit(1);
   });
 }
+``
