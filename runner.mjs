@@ -373,33 +373,100 @@ async function broadcastTicketEvent(action = 'update', ticketId = null) {
 }
 
 async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
-  if (!ticketId) return;
+  if (!ticketId) return false;
   try {
     const { data: srcRow } = await db
       .from('ticketing_settings')
       .select('value')
       .eq('key', `wa_group_ticket_source_${ticketId}`)
       .maybeSingle();
-    if (!srcRow?.value?.groupJid) return;
+    if (!srcRow?.value?.groupJid) return false;
 
-    const token = await cloud.getAccessToken();
-    const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/${encodeURIComponent(ticketId)}/notify-wa`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(escalationReason ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(escalationReason ? { body: JSON.stringify({ reason: escalationReason }) } : {}),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) {
-      const errTxt = await res.text().catch(() => '');
-      console.warn(`⚠️ [WA NOTIFY] HTTP ${res.status} untuk tiket ${ticketId}: ${errTxt.slice(0, 120)}`);
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const token = await cloud.getAccessToken();
+        const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/${encodeURIComponent(ticketId)}/notify-wa`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(escalationReason ? { 'Content-Type': 'application/json' } : {}),
+          },
+          ...(escalationReason ? { body: JSON.stringify({ reason: escalationReason }) } : {}),
+          signal: AbortSignal.timeout(25000),
+        });
+
+        const payload = await res.json().catch(() => null);
+        if (res.ok && payload?.notified) {
+          return true;
+        }
+        const reason = String(payload?.reason || '');
+        if (res.ok && (reason === 'already_notified' || reason === 'not_from_wa_group' || reason === 'not_ready_for_reply')) {
+          return true;
+        }
+
+        const errDetail = payload?.detail || payload?.error || reason || `HTTP ${res.status}`;
+        console.warn(`⚠️ [WA NOTIFY] Percobaan ${attempt}/${maxAttempts} gagal untuk tiket ${ticketId}: ${String(errDetail).slice(0, 140)}`);
+      } catch (err) {
+        console.warn(`⚠️ [WA NOTIFY] Percobaan ${attempt}/${maxAttempts} error (${ticketId}):`, err?.message || err);
+      }
+
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 2500));
+      }
     }
+    return false;
   } catch (err) {
     console.warn(`⚠️ [WA NOTIFY] Gagal memanggil notify-wa (${ticketId}):`, err?.message || err);
+    return false;
   }
+}
+
+let lastWaRetrySweepTime = 0;
+async function retryPendingWaGroupNotifications() {
+  if (Date.now() - lastWaRetrySweepTime < 120000) return;
+  lastWaRetrySweepTime = Date.now();
+
+  try {
+    const { data: sourceRows, error } = await db
+      .from('ticketing_settings')
+      .select('key, value, updated_at')
+      .like('key', 'wa_group_ticket_source_%')
+      .order('updated_at', { ascending: false })
+      .limit(12);
+
+    if (error || !Array.isArray(sourceRows) || sourceRows.length === 0) return;
+
+    const sixHoursAgoMs = Date.now() - 6 * 60 * 60 * 1000;
+    const pendingCandidates = sourceRows.filter((row) => {
+      const val = row?.value;
+      if (!val || typeof val !== 'object' || !val.groupJid || !val.ticketId) return false;
+      if (val.lastNotifiedKey) return false;
+      const ts = Date.parse(val.createdAt || row.updated_at || '');
+      return Number.isFinite(ts) && ts >= sixHoursAgoMs;
+    });
+
+    for (const row of pendingCandidates) {
+      const ticketId = String(row.value.ticketId);
+      const { data: t } = await db
+        .from('tickets')
+        .select('id, status, ticket_number')
+        .eq('id', ticketId)
+        .maybeSingle();
+
+      if (!t) continue;
+      const isTerminal =
+        t.status === 'ticket_issued' ||
+        t.status === 'closed' ||
+        t.status === 'failed' ||
+        Boolean(String(t.ticket_number || '').trim());
+      if (isTerminal) {
+        logEvent(`🔁 [WA NOTIFY RETRY] Mengirim ulang notifikasi grup WA yang tertunda untuk tiket ${ticketId}...`);
+        await notifyWaGroupIfNeeded(ticketId);
+      }
+    }
+  } catch { }
 }
 
 // Utilitas Logging Bersih & Anti-Spam
@@ -4783,6 +4850,9 @@ async function startBotLoop() {
 
       // Cek dan picu pengiriman rekapan absensi harian otomatis jika waktu target tiba (~1 menit sekali)
       await checkAndTriggerDailyAttendanceRecap();
+
+      // Cek & kirim ulang notifikasi WA grup yang tertunda akibat gangguan jaringan (~2 menit sekali)
+      await retryPendingWaGroupNotifications();
 
       const maybeApplySelfUpdate = async () => {
         const diskVersionSha = readCurrentVersionSha();
