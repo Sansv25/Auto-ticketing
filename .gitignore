@@ -3,8 +3,11 @@
 .env.*
 !.env.example
 
-# Dependensi
+# Dependensi & Runtime Portable
 node_modules/
+.node_runtime/
+.node_runtime_tmp/
+dist/
 
 # Sesi Login Chrome & Token Pengguna (Wajib diabaikan agar tidak bocor)
 .chrome_profile/

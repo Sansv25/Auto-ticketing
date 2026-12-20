@@ -2,35 +2,38 @@
 PANDUAN MENJALANKAN BOT OTOMASI TIKET PIKET ICONNET
 ============================================================
 
-Paket ini digunakan oleh anak magang / petugas piket yang bertugas
-untuk memantau antrean tiket dari web Cloudflare/Neon dan secara otomatis
-mengirimkan pelaporan keluhan ke DM Instagram @iconnet.here.
+Paket ini digunakan oleh anak magang / petugas piket untuk
+memantau antrean tiket dari web dan secara otomatis mengirimkan
+pelaporan keluhan ke DM Instagram @iconnet.here.
 
 SYARAT DI LAPTOP PETUGAS:
 1. Google Chrome sudah terpasang.
-2. Node.js (jika belum ada, jalankan 2_MULAI_PIKET.bat lalu tekan Y saat ditanya untuk instal otomatis langsung di terminal).
+2. TIDAK PERLU install Node.js manual jika memakai paket Portable
+   (jika Node.js belum ada, BotPiketICONNET.exe otomatis menyiapkan
+   runtime Node.js portable di folder .node_runtime tanpa hak Admin).
 
 LANGKAH PENGGUNAAN:
-1. Jalankan "1_LOGIN_INSTAGRAM.bat" (Hanya sekali saja saat pertama kali):
+1. Jalankan "LoginInstagram.exe" (atau 1_LOGIN_INSTAGRAM.bat) sekali di awal:
    - Login ke akun Instagram pelapor tim Anda di jendela Chrome yang muncul.
    - Setelah masuk ke DM / Beranda, tutup jendela Chrome tersebut.
 
-2. Jalankan "2_MULAI_PIKET.bat" saat shift piket Anda dimulai:
+2. Jalankan "BotPiketICONNET.exe" (atau 2_MULAI_PIKET.bat) saat shift piket dimulai:
    - Jika pertama kali di laptop ini, masukkan email dan password akun
      web Absensi (https://absen-icnt.madesanjaya255.workers.dev) di terminal.
-     (Jika biasanya login via Google, buat password dulu di Web -> Profil Saya -> Keamanan & Password Akun)
+     (Jika biasa login via Google, buat password dulu di Web -> Profil Saya)
    - TIDAK PERLU COPY MANUAL FILE .env! Konfigurasi dan Kunci AI akan
      otomatis diunduh dari server Neon dan disimpan sendiri oleh bot.
-   - Bot akan langsung aktif dan di web dashboard akan muncul indikator:
+   - Bot langsung aktif dan di web dashboard muncul indikator:
      "🟢 Bot Piket Online (Nama Anda)".
-   - Biarkan jendela terminal tetap menyala selama jam piket.
+   - Biarkan jendela aplikasi tetap terbuka selama jam piket.
 
 3. Selesai Piket:
-   - Cukup tutup jendela terminal "2_MULAI_PIKET.bat" (atau tekan Ctrl+C).
+   - Cukup tutup jendela "BotPiketICONNET.exe" (atau tekan Ctrl+C).
    - Di web dashboard, status bot otomatis berganti menjadi Offline.
 
 4. AUTO-UPDATE OTOMATIS:
-   - Setiap kali Anda menjalankan "2_MULAI_PIKET.bat", bot akan otomatis
-     memeriksa pembaruan versi terbaru dari GitHub dan mengunduhnya mandiri.
-   - Anda TIDAK PERLU mengetik "git pull" di terminal!
+   - Setiap kali Anda menjalankan "BotPiketICONNET.exe", bot otomatis
+     memeriksa pembaruan skrip terbaru dari GitHub dan mengunduhnya mandiri.
+   - Anda TIDAK PERLU mengetik "git pull" atau mengunduh ulang .exe
+     selama pembaruan hanya pada logika bot (.mjs)!
 ============================================================
