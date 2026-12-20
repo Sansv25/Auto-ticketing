@@ -1283,7 +1283,9 @@ function evaluateOutboundSafetyGuard({
   globalAiAutoEnabled: globalEnabledOverride = true,
   nowMs = Date.now(),
 }) {
-  const safeOut = Array.isArray(outMessages) ? outMessages : [];
+  const safeOut = (Array.isArray(outMessages) ? outMessages : []).filter(
+    (m) => !String(m?.ig_mid || '').startsWith('photo_upload_')
+  );
   const totalOutboundCount = safeOut.length;
   const aiMessages = safeOut.filter(
     (m) => m?.sender === 'ai' && !String(m?.ig_mid || '').startsWith('queue_wait_')
@@ -1970,12 +1972,12 @@ async function scrollChatToBottom(page) {
       return scrolled;
     });
     if (didScroll) {
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 300));
     }
   } catch { }
 }
 
-async function scrollChatUpStep(page, stepPx = 550) {
+async function scrollChatUpStep(page, stepPx = 750) {
   try {
     const moved = await page.evaluate((px) => {
       const mainEl = document.querySelector('div[role="main"]') || document.body;
@@ -2002,7 +2004,7 @@ async function scrollChatUpStep(page, stepPx = 550) {
       return scrolled;
     }, stepPx);
     if (moved) {
-      await new Promise((r) => setTimeout(r, 280));
+      await new Promise((r) => setTimeout(r, 320));
     }
     return moved;
   } catch {
@@ -2012,17 +2014,9 @@ async function scrollChatUpStep(page, stepPx = 550) {
 
 function hasOpeningInMessages(messages, activeTicket) {
   if (!messages || !activeTicket?.customer_id) return false;
-  return messages.some((item) => {
-    const text = item?.text || '';
-    return (
-      item?.direction === 'out' &&
-      text.includes(activeTicket.customer_id) &&
-      (text.includes('ID Pelanggan') ||
-        text.includes('Nama Pelanggan') ||
-        text.includes('Keluhan:') ||
-        text.includes('izin melaporkan'))
-    );
-  });
+  return messages.some(
+    (item) => item?.direction === 'out' && (item?.text || '').includes(activeTicket.customer_id)
+  );
 }
 
 function mergeThreadSnapshots(olderMsgs, newerMsgs) {
@@ -2045,7 +2039,7 @@ function mergeThreadSnapshots(olderMsgs, newerMsgs) {
   return [...olderMsgs, ...newerMsgs];
 }
 
-async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessages, maxSteps = 4) {
+async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessages, maxSteps = 10) {
   let combined = Array.isArray(initialMessages) ? initialMessages : [];
   if (!activeTicket?.customer_id || hasOpeningInMessages(combined, activeTicket)) {
     return combined;
@@ -2053,7 +2047,7 @@ async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessage
 
   try {
     for (let step = 0; step < maxSteps; step++) {
-      const moved = await scrollChatUpStep(page, 550);
+      const moved = await scrollChatUpStep(page, 750);
       if (!moved) break;
       const snap = await scrapeRawThreadMessages(page);
       if (snap && snap.length > 0) {
@@ -2246,6 +2240,196 @@ async function _doSendMessage(page, text) {
   await new Promise((r) => setTimeout(r, 1000));
 }
 
+const uploadedImageIdsByTicket = new Map();
+
+function getUploadedImagesSettingKey(ticketId) {
+  return `uploaded_ig_images_${ticketId}`;
+}
+
+/** Determine which ticket_images rows have not yet been uploaded to Instagram DM. */
+function filterPendingTicketImages({
+  allImages = [],
+  uploadedIds = [],
+  hasTrackingRecord = false,
+  openingCreatedAt = null,
+  ticketStartedAt = null,
+}) {
+  const safeImages = Array.isArray(allImages) ? allImages : [];
+  if (safeImages.length === 0) return [];
+  const knownSet = new Set(Array.isArray(uploadedIds) ? uploadedIds.map((id) => String(id)) : []);
+  if (hasTrackingRecord || knownSet.size > 0) {
+    return safeImages.filter((img) => img?.id && !knownSet.has(String(img.id)));
+  }
+
+  const anchorIso = openingCreatedAt || ticketStartedAt;
+  const anchorMs = anchorIso ? Date.parse(anchorIso) : NaN;
+  if (!Number.isFinite(anchorMs)) {
+    return [];
+  }
+  return safeImages.filter((img) => {
+    const imgMs = Date.parse(img?.created_at || '');
+    return Number.isFinite(imgMs) && imgMs > anchorMs + 20000;
+  });
+}
+
+async function uploadTicketImagesToInstagram(page, imagesToUpload = []) {
+  if (!Array.isArray(imagesToUpload) || imagesToUpload.length === 0) {
+    return [];
+  }
+
+  const tempEntries = [];
+  try {
+    for (let i = 0; i < imagesToUpload.length; i++) {
+      const img = imagesToUpload[i];
+      if (!img?.storage_path) continue;
+      const { data: fileData, error: downloadError } = await storageClient
+        .from('ticket-images')
+        .download(img.storage_path);
+
+      if (!downloadError && fileData) {
+        const lowerPath = img.storage_path.toLowerCase();
+        const ext = lowerPath.endsWith('.png') ? '.png' : lowerPath.endsWith('.webp') ? '.webp' : '.jpg';
+        const tempPath = path.resolve(__dirname, `temp_${Date.now()}_${i}${ext}`);
+        const buffer = Buffer.from(await fileData.arrayBuffer());
+        fs.writeFileSync(tempPath, buffer);
+        tempEntries.push({ id: img.id, path: tempPath });
+      } else {
+        console.warn(
+          `   ⚠️ Gagal mengunduh foto (${img.storage_path}): ${downloadError?.message || 'Data gambar kosong'}`
+        );
+      }
+    }
+
+    if (tempEntries.length === 0) {
+      console.warn('   ⚠️ Tidak ada file foto yang berhasil diunduh untuk dilampirkan.');
+      return [];
+    }
+
+    const fileInput = await page.$('input[type="file"]');
+    if (!fileInput) {
+      console.warn('   ⚠️ Input file upload Instagram DM tidak ditemukan di halaman.');
+      return [];
+    }
+
+    await fileInput.uploadFile(...tempEntries.map((entry) => entry.path));
+    await new Promise((r) => setTimeout(r, 3000));
+
+    const sendClicked = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('div[role="button"], button'));
+      for (const b of buttons) {
+        const text = (b.innerText || b.getAttribute('aria-label') || '').trim();
+        if (text === 'Send' || text === 'Kirim') {
+          b.click();
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (!sendClicked) {
+      await page.keyboard.press('Enter');
+    }
+    await new Promise((r) => setTimeout(r, 4500));
+    console.log(`   ✓ ${tempEntries.length} foto berhasil dilampirkan ke Instagram DM.`);
+    return tempEntries.map((entry) => String(entry.id));
+  } catch (err) {
+    console.warn('   ⚠️ Gagal upload foto otomatis:', err.message);
+    return [];
+  } finally {
+    for (const entry of tempEntries) {
+      try {
+        fs.unlinkSync(entry.path);
+      } catch { }
+    }
+  }
+}
+
+async function saveUploadedImageTracking(ticketId, uploadedIds) {
+  const uniqueIds = Array.from(new Set((uploadedIds || []).map((id) => String(id)).filter(Boolean)));
+  uploadedImageIdsByTicket.set(ticketId, new Set(uniqueIds));
+  try {
+    await db.from('ticketing_settings').upsert({
+      key: getUploadedImagesSettingKey(ticketId),
+      value: uniqueIds,
+      updated_at: new Date().toISOString(),
+    });
+  } catch { }
+}
+
+async function syncPendingTicketImagesToInstagram(page, activeTicket) {
+  if (!activeTicket?.id) return;
+  try {
+    const { data: allImages, error: imgErr } = await db
+      .from('ticket_images')
+      .select('id, storage_path, created_at')
+      .eq('ticket_id', activeTicket.id)
+      .order('created_at', { ascending: true });
+    if (imgErr || !Array.isArray(allImages) || allImages.length === 0) return;
+
+    const cachedSet = uploadedImageIdsByTicket.get(activeTicket.id);
+    let uploadedIds = cachedSet ? Array.from(cachedSet) : [];
+    let hasTrackingRecord = Boolean(cachedSet);
+
+    if (!hasTrackingRecord) {
+      const { data: trackRow } = await db
+        .from('ticketing_settings')
+        .select('value')
+        .eq('key', getUploadedImagesSettingKey(activeTicket.id))
+        .maybeSingle();
+      if (Array.isArray(trackRow?.value)) {
+        hasTrackingRecord = true;
+        uploadedIds = trackRow.value.map((id) => String(id));
+        uploadedImageIdsByTicket.set(activeTicket.id, new Set(uploadedIds));
+      }
+    }
+
+    let openingCreatedAt = null;
+    if (!hasTrackingRecord) {
+      const { data: firstOut } = await db
+        .from('ticket_messages')
+        .select('created_at')
+        .eq('ticket_id', activeTicket.id)
+        .eq('direction', 'out')
+        .order('created_at', { ascending: true })
+        .limit(1);
+      openingCreatedAt = firstOut?.[0]?.created_at || null;
+    }
+
+    const pendingImages = filterPendingTicketImages({
+      allImages,
+      uploadedIds,
+      hasTrackingRecord,
+      openingCreatedAt,
+      ticketStartedAt: activeTicket.started_at,
+    });
+
+    if (pendingImages.length === 0) return;
+
+    logEvent(`\n📎 [FOTO TAMBAHAN] Mengirim ${pendingImages.length} foto baru ke DM Instagram untuk "${activeTicket.name}"...`);
+    await scrollChatToBottom(page);
+    const newlyUploadedIds = await uploadTicketImagesToInstagram(page, pendingImages);
+    if (newlyUploadedIds.length > 0) {
+      const baseIds = hasTrackingRecord
+        ? uploadedIds
+        : allImages
+            .filter((img) => !pendingImages.some((p) => p.id === img.id))
+            .map((img) => String(img.id));
+      await saveUploadedImageTracking(activeTicket.id, [...baseIds, ...newlyUploadedIds]);
+      ticketVisionCache.delete(activeTicket.id);
+      await db.from('ticket_messages').insert({
+        ticket_id: activeTicket.id,
+        direction: 'out',
+        sender: 'admin',
+        body: `📎 [Mengirim ${newlyUploadedIds.length} foto tambahan ke CS ICONNET]`,
+        ig_mid: `photo_upload_${activeTicket.id}_${Date.now()}`,
+      });
+      await broadcastTicketEvent('update', activeTicket.id);
+    }
+  } catch (err) {
+    console.warn('⚠️ Gagal mengunggah foto tambahan ke IG DM:', err?.message || err);
+  }
+}
+
 // Eksekusi Kirim Tiket Baru ke Instagram (tiket sudah diklaim atomik sebelumnya!)
 async function dispatchTicket(ticket) {
   console.log(`\n🚀 [KIRIM TIKET] Memulai pengiriman: "${ticket.name}" (ID: ${ticket.customer_id}) via ${getRunnerLabel()}...`);
@@ -2267,70 +2451,15 @@ async function dispatchTicket(ticket) {
     const { data: images } = await db
       .from('ticket_images')
       .select('*')
-      .eq('ticket_id', ticket.id);
+      .eq('ticket_id', ticket.id)
+      .order('created_at', { ascending: true });
 
+    let uploadedInitialIds = [];
     if (images && images.length > 0) {
       console.log(`   Mengunggah ${images.length} foto lampiran...`);
-      const tempPaths = [];
-      try {
-        for (let i = 0; i < images.length; i++) {
-          const img = images[i];
-          const { data: fileData, error: downloadError } = await storageClient
-            .from('ticket-images')
-            .download(img.storage_path);
-
-          if (!downloadError && fileData) {
-            const ext = img.storage_path.endsWith('.png') ? '.png' : '.jpg';
-            const tempPath = path.resolve(__dirname, `temp_${Date.now()}_${i}${ext}`);
-            const buffer = Buffer.from(await fileData.arrayBuffer());
-            fs.writeFileSync(tempPath, buffer);
-            tempPaths.push(tempPath);
-          } else {
-            console.warn(
-              `   ⚠️ Gagal mengunduh foto (${img.storage_path}): ${downloadError?.message || 'Data gambar kosong'}`
-            );
-          }
-        }
-
-        if (tempPaths.length > 0) {
-          const fileInput = await page.$('input[type="file"]');
-          if (fileInput) {
-            await fileInput.uploadFile(...tempPaths);
-            await new Promise((r) => setTimeout(r, 3000));
-
-            const sendClicked = await page.evaluate(() => {
-              const buttons = Array.from(document.querySelectorAll('div[role="button"], button'));
-              for (const b of buttons) {
-                const text = (b.innerText || b.getAttribute('aria-label') || '').trim();
-                if (text === 'Send' || text === 'Kirim') {
-                  b.click();
-                  return true;
-                }
-              }
-              return false;
-            });
-
-            if (!sendClicked) {
-              await page.keyboard.press('Enter');
-            }
-            await new Promise((r) => setTimeout(r, 4500));
-            console.log('   ✓ Foto berhasil dilampirkan.');
-          } else {
-            console.warn('   ⚠️ Input file upload Instagram DM tidak ditemukan di halaman.');
-          }
-        } else {
-          console.warn('   ⚠️ Tidak ada file foto yang berhasil diunduh untuk dilampirkan.');
-        }
-      } catch (err) {
-        console.warn('   ⚠️ Gagal upload foto otomatis:', err.message);
-      } finally {
-        for (const p of tempPaths) {
-          try {
-            fs.unlinkSync(p);
-          } catch { }
-        }
-      }
+      uploadedInitialIds = await uploadTicketImagesToInstagram(page, images);
     }
+    await saveUploadedImageTracking(ticket.id, uploadedInitialIds);
 
     const now = new Date().toISOString();
     const updatePayload = multiBotSchemaReady
@@ -3614,8 +3743,9 @@ async function syncActiveChat(activeTicket) {
     // Pastikan container selalu di-scroll ke bawah agar pesan terbaru dari CS ter-render oleh virtual scroller Instagram
     await scrollChatToBottom(page);
 
-    // 0. Cek dan kirim balasan manual dari Web Dashboard jika ada yang berstatus pending
+    // 0. Cek dan kirim balasan manual dari Web Dashboard & foto tambahan yang baru diunggah
     await sendPendingOutboundMessages(page, activeTicket);
+    await syncPendingTicketImagesToInstagram(page, activeTicket);
 
     let messages = await scrapeRawThreadMessages(page);
     if (!messages || messages.length === 0) return;
@@ -3627,7 +3757,7 @@ async function syncActiveChat(activeTicket) {
     if (dbReadFailed) return;
 
     if (openingMsgIndex === -1 && activeTicket.customer_id) {
-      messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 4);
+      messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 10);
       ({ csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex, dbReadFailed } = await extractTicketCsBubbles(messages, activeTicket, {
         syncManualOut: true,
         requireOpeningIndex: true,
@@ -3955,14 +4085,17 @@ async function syncActiveChat(activeTicket) {
       try {
         const { data: latestDbMsgs, error: latestDbErr } = await db
           .from('ticket_messages')
-          .select('direction')
+          .select('direction, ig_mid')
           .eq('ticket_id', activeTicket.id)
           .order('created_at', { ascending: false })
-          .limit(1);
+          .limit(5);
         if (latestDbErr || !Array.isArray(latestDbMsgs)) {
           return;
         }
-        if (latestDbMsgs?.[0]?.direction === 'out') {
+        const latestConvMsg = latestDbMsgs.find(
+          (m) => !String(m?.ig_mid || '').startsWith('photo_upload_')
+        );
+        if (latestConvMsg?.direction === 'out') {
           alreadyRepliedAfterLastCs = true;
         }
       } catch {
@@ -5021,6 +5154,7 @@ export {
   detectCopiedRawDataInReply,
   detectTicketCategory,
   evaluateOutboundSafetyGuard,
+  filterPendingTicketImages,
   isKnownOutboundText,
   isRepetitiveOrForcingReply,
   normalizeOutboundForDedup,
