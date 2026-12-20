@@ -22,7 +22,7 @@ Aplikasi bot lokal untuk petugas piket magang ICONNET Bali & Nusa Tenggara. Bot 
 3. Setelah masuk ke Beranda / DM, **tutup jendela Chrome** tersebut. Sesi login akan tersimpan permanen di laptop Anda.
 
 ### Langkah 2: Mulai Shift Piket
-1. Klik ganda **`BotPiketICONNET.exe`** *(alternatif: `2_MULAI_PIKET.bat`)*.
+1. Klik ganda **`BotPiketICONNET.exe`** *(cukup buka **1 jendela saja** — bisa menyalakan 1 atau beberapa akun IG piket secara bersamaan; alternatif: `2_MULAI_PIKET.bat` yang terpisah per jendela terminal)*.
 2. *(Pertama kali saja)*: Masukkan email & password akun web Absensi Piket (`https://absen-icnt.madesanjaya255.workers.dev`) di terminal.
    - Jika biasa login web menggunakan tombol **Google**, buat password akun terlebih dahulu lewat menu **Profil Saya → Keamanan & Password Akun**.
    - **Zero-Manual Config**: Anda tidak perlu memindahkan file `.env` secara manual! Bot otomatis mendownload konfigurasi dan kunci AI dari server Neon.

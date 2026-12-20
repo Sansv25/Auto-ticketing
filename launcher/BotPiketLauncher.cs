@@ -14,11 +14,11 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Bot Piket ICONNET")]
-[assembly: AssemblyDescription("Aplikasi Desktop Bot Otomasi Tiket Piket ICONNET")]
+[assembly: AssemblyDescription("Aplikasi Desktop Multi-Bot Otomasi Tiket Piket ICONNET")]
 [assembly: AssemblyCompany("ICONNET Balinusra")]
 [assembly: AssemblyProduct("Bot Piket ICONNET")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 namespace BotPiketLauncher
 {
@@ -31,7 +31,6 @@ namespace BotPiketLauncher
         public string IgUsername { get; set; }
         public string IgUserId { get; set; }
         public bool IsLocked { get; set; }
-        public int LockPid { get; set; }
 
         public string ComboLabel
         {
@@ -39,9 +38,10 @@ namespace BotPiketLauncher
             {
                 string igPart = !string.IsNullOrEmpty(IgUsername)
                     ? " (@" + IgUsername + ")"
-                    : (!string.IsNullOrEmpty(IgUserId) ? " (IG-" + IgUserId.Substring(Math.Max(0, IgUserId.Length - 4)) + ")" : (Exists ? "" : " [Belum login IG]"));
-                string lockPart = IsLocked ? " [AKTIF DI WINDOW LAIN]" : "";
-                return DisplayName + igPart + lockPart;
+                    : (!string.IsNullOrEmpty(IgUserId)
+                        ? " (IG-" + IgUserId.Substring(Math.Max(0, IgUserId.Length - 4)) + ")"
+                        : (Exists ? "" : " [Belum login IG]"));
+                return DisplayName + igPart + (IsLocked ? " [AKTIF]" : "");
             }
         }
 
@@ -50,16 +50,56 @@ namespace BotPiketLauncher
             get
             {
                 if (Name == "default")
-                    return !string.IsNullOrEmpty(IgUsername) ? "@" + IgUsername + " (Utama)" : "Utama";
+                    return !string.IsNullOrEmpty(IgUsername) ? "@" + IgUsername + " (Utama)" : "Profil Utama";
                 return !string.IsNullOrEmpty(IgUsername) ? "@" + IgUsername + " (" + Name + ")" : Name;
             }
         }
+    }
+
+    internal sealed class LogEntry
+    {
+        public string Timestamp { get; set; }
+        public string WorkerTag { get; set; }
+        public string Text { get; set; }
+        public Color Color { get; set; }
+    }
+
+    internal enum WorkerState
+    {
+        Idle,
+        Starting,
+        Online,
+        Busy,
+        Stopping,
+        Error,
+        ExternalLock
+    }
+
+    internal sealed class WorkerInstance
+    {
+        public ProfileItem Profile { get; set; }
+        public WorkerState State { get; set; }
+        public string BadgeText { get; set; }
+        public string LiveStatus { get; set; }
+        public string IgLabel { get; set; }
+        public Process ActiveProcess { get; set; }
+        public volatile bool StopRequested;
+        public readonly List<LogEntry> Logs = new List<LogEntry>();
+
+        // UI Card references
+        public Panel CardPanel;
+        public Label LblTitle;
+        public Label LblSub;
+        public Label LblBadge;
+        public Label LblStatus;
+        public Button BtnToggle;
     }
 
     internal static class Theme
     {
         public static readonly Color BgWindow = Color.FromArgb(15, 23, 42);       // #0F172A
         public static readonly Color BgCard = Color.FromArgb(30, 41, 59);         // #1E293B
+        public static readonly Color BgCardSelected = Color.FromArgb(30, 58, 95); // Highlighted card
         public static readonly Color BgSubCard = Color.FromArgb(22, 32, 50);      // #162032
         public static readonly Color BgLog = Color.FromArgb(10, 15, 28);          // #0A0F1C
         public static readonly Color BgInput = Color.FromArgb(15, 23, 42);
@@ -67,7 +107,6 @@ namespace BotPiketLauncher
         public static readonly Color TextPrimary = Color.FromArgb(241, 245, 249); // #F1F5F9
         public static readonly Color TextMuted = Color.FromArgb(148, 163, 184);   // #94A3B8
         public static readonly Color Emerald = Color.FromArgb(16, 185, 129);      // #10B981
-        public static readonly Color EmeraldDark = Color.FromArgb(6, 78, 59);
         public static readonly Color Blue = Color.FromArgb(37, 99, 235);          // #2563EB
         public static readonly Color Rose = Color.FromArgb(225, 29, 72);          // #E11D48
         public static readonly Color Amber = Color.FromArgb(245, 158, 11);        // #F59E0B
@@ -118,7 +157,7 @@ namespace BotPiketLauncher
             log("[SETUP] Mengunduh skrip bot dari GitHub (" + RepoOwner + "/" + RepoName + ")...");
             using (var wc = new WebClient())
             {
-                wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.0");
+                wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.1");
                 foreach (string rel in BootstrapFiles)
                 {
                     string target = Path.Combine(appDir, rel);
@@ -169,7 +208,7 @@ namespace BotPiketLauncher
                 log("  -> Mengunduh " + zipName + "...");
                 using (var wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.0");
+                    wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.1");
                     wc.DownloadFile(downloadUrl, tempZip);
                 }
 
@@ -265,7 +304,6 @@ namespace BotPiketLauncher
 
         public static List<ProfileItem> LoadProfiles(string appDir, string nodeExe)
         {
-            var list = new List<ProfileItem>();
             string profilesScript = Path.Combine(appDir, "profiles.mjs");
             if (!string.IsNullOrEmpty(nodeExe) && File.Exists(profilesScript))
             {
@@ -295,7 +333,7 @@ namespace BotPiketLauncher
                 catch { }
             }
 
-            // Fallback cepat membaca folder profil langsung tanpa node
+            var list = new List<ProfileItem>();
             string defDir = Path.Combine(appDir, ".chrome_profile");
             list.Add(new ProfileItem
             {
@@ -331,7 +369,6 @@ namespace BotPiketLauncher
             var list = new List<ProfileItem>();
             if (string.IsNullOrWhiteSpace(json)) return list;
 
-            // Split top-level array objects reliably
             var objMatches = Regex.Matches(json, @"\{\s*""name""\s*:\s*""([^""]*)""[\s\S]*?(?=\n\s*\}\s*,|\n\s*\}\s*\])");
             foreach (Match m in objMatches)
             {
@@ -493,7 +530,7 @@ namespace BotPiketLauncher
             {
                 using (var wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.0");
+                    wc.Headers.Add("User-Agent", "BotPiketICONNET-GUI/2.1");
                     string json = wc.DownloadString("https://nodejs.org/dist/index.json");
                     var matches = Regex.Matches(json, "\"version\"\\s*:\\s*\"(v\\d+\\.\\d+\\.\\d+)\"[^}]*?\"lts\"\\s*:\\s*\"[^\"]+\"");
                     if (matches.Count > 0)
@@ -805,25 +842,31 @@ namespace BotPiketLauncher
 
         private string _nodeExe;
         private string _nodeDir;
-        private List<ProfileItem> _profiles = new List<ProfileItem>();
+        private bool _workspaceReady;
 
-        private Process _activeBotProc;
-        private volatile bool _isBotRunning;
-        private volatile bool _stopRequested;
+        private readonly Dictionary<string, WorkerInstance> _workers = new Dictionary<string, WorkerInstance>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> _workerOrder = new List<string>();
+        private readonly List<LogEntry> _combinedLogs = new List<LogEntry>();
+        private readonly object _logLock = new object();
+
+        private string _selectedWorkerKey = "";
+        private bool _showCombinedLogs = false;
+        private volatile bool _isUpdating;
 
         // UI Controls
-        private Label _lblStatusBadge;
+        private Label _lblGlobalBadge;
         private Label _lblWebAccount;
-        private Label _lblIgAccount;
-        private Label _lblLiveStatus;
-        private ComboBox _cmbProfile;
-        private Button _btnRefreshProfiles;
-        private Button _btnLoginIg;
         private Button _btnWebLogin;
-        private Button _btnStart;
-        private Button _btnStop;
+        private Button _btnStartAll;
+        private Button _btnStopAll;
+        private Button _btnLoginIg;
+        private Button _btnRefresh;
         private Button _btnUpdate;
         private Button _btnOpenWeb;
+        private FlowLayoutPanel _pnlWorkerList;
+        private Label _lblLogHeader;
+        private Label _lblLiveStatus;
+        private CheckBox _chkCombined;
         private Button _btnClearLog;
         private RichTextBox _rtbLog;
 
@@ -832,9 +875,9 @@ namespace BotPiketLauncher
             _appDir = appDir;
             _initialProfileArg = initialProfileArg ?? "";
 
-            Text = "Bot Piket ICONNET — Desktop Controller";
-            MinimumSize = new Size(780, 560);
-            Size = new Size(920, 640);
+            Text = "Bot Piket ICONNET — Multi-Bot Desktop";
+            MinimumSize = new Size(880, 580);
+            Size = new Size(1040, 680);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.BgWindow;
             ForeColor = Theme.TextPrimary;
@@ -853,59 +896,57 @@ namespace BotPiketLauncher
             var pnlHeader = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 72,
-                BackColor = Theme.BgCard,
-                Padding = new Padding(18, 12, 18, 12)
+                Height = 68,
+                BackColor = Theme.BgCard
             };
 
             var lblTitle = new Label
             {
-                Text = "Bot Piket ICONNET",
+                Text = "Bot Piket ICONNET — Multi-Akun",
                 Font = new Font("Segoe UI", 14.5f, FontStyle.Bold),
                 ForeColor = Theme.TextPrimary,
-                Location = new Point(18, 12),
+                Location = new Point(18, 10),
                 AutoSize = true
             };
 
             var lblSub = new Label
             {
-                Text = "Otomasi Pelaporan Tiket Instagram DM • PT Indonesia Comnets Plus (Balinusra)",
+                Text = "Jalankan 1 atau beberapa akun bot IG piket secara bersamaan cukup dari 1 jendela aplikasi",
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = Theme.TextMuted,
-                Location = new Point(18, 40),
+                Location = new Point(18, 38),
                 AutoSize = true
             };
 
-            _lblStatusBadge = new Label
+            _lblGlobalBadge = new Label
             {
-                Text = "⚪ Menyiapkan...",
+                Text = "🟡 Menyiapkan...",
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                BackColor = Theme.SlateBtn,
-                ForeColor = Theme.TextPrimary,
+                BackColor = Theme.Amber,
+                ForeColor = Color.Black,
                 AutoSize = false,
                 Size = new Size(210, 32),
                 TextAlign = ContentAlignment.MiddleCenter,
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(680, 20)
+                Location = new Point(802, 18)
             };
 
-            pnlHeader.Controls.AddRange(new Control[] { lblTitle, lblSub, _lblStatusBadge });
+            pnlHeader.Controls.AddRange(new Control[] { lblTitle, lblSub, _lblGlobalBadge });
 
-            // 2. Account & Profile Strip
-            var pnlMeta = new Panel
+            // 2. Top Toolbar & Account Strip
+            var pnlToolbar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 96,
-                BackColor = Theme.BgSubCard,
-                Padding = new Padding(18, 10, 18, 10)
+                Height = 56,
+                BackColor = Theme.BgSubCard
             };
 
             var lblWebPrefix = new Label
             {
-                Text = "Akun Web Absen:",
+                Text = "Akun Web:",
                 ForeColor = Theme.TextMuted,
                 Font = new Font("Segoe UI", 8.5f),
-                Location = new Point(18, 14),
+                Location = new Point(18, 19),
                 AutoSize = true
             };
 
@@ -914,124 +955,156 @@ namespace BotPiketLauncher
                 Text = "Memeriksa...",
                 ForeColor = Theme.TextPrimary,
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                Location = new Point(125, 13),
-                Size = new Size(270, 22)
+                Location = new Point(84, 18),
+                Size = new Size(195, 22)
             };
 
-            _btnWebLogin = MakeSmallButton("Login / Ganti Akun Web", Theme.SlateBtn, new Point(400, 9), new Size(155, 28));
-            _btnWebLogin.Click += (s, e) => PromptAndSaveOrClearSession();
+            _btnWebLogin = MakeBtn("Ganti Akun Web", Theme.SlateBtn, new Point(282, 12), new Size(112, 32), 8.5f);
+            _btnWebLogin.Click += (s, e) => PromptAndChangeWebAccount();
 
-            var lblIgPrefix = new Label
-            {
-                Text = "Instagram Aktif:",
-                ForeColor = Theme.TextMuted,
-                Font = new Font("Segoe UI", 8.5f),
-                Location = new Point(575, 14),
-                AutoSize = true
-            };
+            _btnStartAll = MakeBtn("▶ Jalankan Semua", Theme.Emerald, new Point(406, 11), new Size(134, 34), 8.5f);
+            _btnStartAll.Enabled = false;
+            _btnStartAll.Click += async (s, e) => await StartAllWorkersAsync();
 
-            _lblIgAccount = new Label
-            {
-                Text = "-",
-                ForeColor = Theme.Emerald,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                Location = new Point(672, 13),
-                Size = new Size(210, 22),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
+            _btnStopAll = MakeBtn("■ Hentikan Semua", Theme.Rose, new Point(548, 11), new Size(130, 34), 8.5f);
+            _btnStopAll.Enabled = false;
+            _btnStopAll.Click += async (s, e) => await StopAllWorkersAsync();
 
-            var lblProfilePrefix = new Label
-            {
-                Text = "Profil Chrome IG:",
-                ForeColor = Theme.TextMuted,
-                Font = new Font("Segoe UI", 8.5f),
-                Location = new Point(18, 56),
-                AutoSize = true
-            };
-
-            _cmbProfile = new ComboBox
-            {
-                Location = new Point(125, 51),
-                Size = new Size(340, 28),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                BackColor = Theme.BgInput,
-                ForeColor = Theme.TextPrimary
-            };
-
-            _btnRefreshProfiles = MakeSmallButton("↻ Refresh", Theme.SlateBtn, new Point(473, 50), new Size(82, 28));
-            _btnRefreshProfiles.Click += async (s, e) => await RefreshProfilesAsync();
-
-            _btnLoginIg = MakeSmallButton("Login / Tambah Akun IG", Theme.Blue, new Point(563, 50), new Size(165, 28));
+            _btnLoginIg = MakeBtn("+ Akun IG", Theme.Blue, new Point(686, 11), new Size(92, 34), 8.5f);
             _btnLoginIg.Click += async (s, e) => await OpenIgLoginDialogAsync();
 
-            pnlMeta.Controls.AddRange(new Control[]
-            {
-                lblWebPrefix, _lblWebAccount, _btnWebLogin,
-                lblIgPrefix, _lblIgAccount,
-                lblProfilePrefix, _cmbProfile, _btnRefreshProfiles, _btnLoginIg
-            });
-
-            // 3. Action Buttons Toolbar
-            var pnlActions = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = 56,
-                BackColor = Theme.BgWindow,
-                Padding = new Padding(18, 10, 18, 8)
-            };
-
-            _btnStart = MakeActionButton("▶  Mulai Bot Piket", Theme.Emerald, new Point(18, 10), new Size(168, 36));
-            _btnStart.Enabled = false;
-            _btnStart.Click += async (s, e) => await StartBotAsync();
-
-            _btnStop = MakeActionButton("■  Hentikan Bot", Theme.Rose, new Point(196, 10), new Size(146, 36));
-            _btnStop.Enabled = false;
-            _btnStop.Click += async (s, e) => await StopBotAsync();
-
-            _btnUpdate = MakeActionButton("⟳  Cek Update", Theme.SlateBtn, new Point(352, 10), new Size(130, 36));
+            _btnUpdate = MakeBtn("⟳ Update", Theme.SlateBtn, new Point(786, 11), new Size(86, 34), 8.5f);
             _btnUpdate.Enabled = false;
             _btnUpdate.Click += async (s, e) => await CheckUpdateManualAsync();
 
-            _btnOpenWeb = MakeActionButton("🌐  Buka Web Tiket", Theme.Blue, new Point(492, 10), new Size(154, 36));
+            _btnOpenWeb = MakeBtn("🌐 Web Tiket", Theme.Blue, new Point(880, 11), new Size(124, 34), 8.5f);
+            _btnOpenWeb.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnOpenWeb.Click += (s, e) =>
             {
                 try { Process.Start(new ProcessStartInfo(BotRuntime.WebTicketingUrl) { UseShellExecute = true }); } catch { }
             };
 
-            _btnClearLog = MakeActionButton("Bersihkan Log", Theme.SlateBtn, new Point(772, 10), new Size(116, 36));
+            pnlToolbar.Controls.AddRange(new Control[]
+            {
+                lblWebPrefix, _lblWebAccount, _btnWebLogin,
+                _btnStartAll, _btnStopAll, _btnLoginIg, _btnUpdate, _btnOpenWeb
+            });
+
+            // 3. Main Body: Left Worker List + Right Log Pane
+            var pnlBody = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Theme.BgWindow,
+                Padding = new Padding(14, 12, 14, 14)
+            };
+
+            // Left Pane: Worker Cards
+            var pnlLeft = new Panel
+            {
+                Dock = DockStyle.Left,
+                Width = 340,
+                BackColor = Theme.BgSubCard,
+                Padding = new Padding(10)
+            };
+
+            var pnlLeftHeader = new Panel { Dock = DockStyle.Top, Height = 36 };
+            var lblListTitle = new Label
+            {
+                Text = "Daftar Akun IG / Bot",
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                ForeColor = Theme.TextPrimary,
+                Location = new Point(2, 6),
+                AutoSize = true
+            };
+            _btnRefresh = MakeBtn("↻ Refresh", Theme.SlateBtn, new Point(236, 3), new Size(82, 28), 8f);
+            _btnRefresh.Click += async (s, e) => await RefreshProfilesAsync();
+            pnlLeftHeader.Controls.AddRange(new Control[] { lblListTitle, _btnRefresh });
+
+            _pnlWorkerList = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                AutoScroll = true,
+                BackColor = Theme.BgSubCard,
+                Padding = new Padding(0, 6, 4, 4)
+            };
+            _pnlWorkerList.SizeChanged += (s, e) => ResizeWorkerCards();
+
+            pnlLeft.Controls.Add(_pnlWorkerList);
+            pnlLeft.Controls.Add(pnlLeftHeader);
+
+            var pnlSpacer = new Panel { Dock = DockStyle.Left, Width = 12, BackColor = Theme.BgWindow };
+
+            // Right Pane: Selected Worker / Combined Live Logs
+            var pnlRight = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Theme.BgCard
+            };
+
+            var pnlRightHeader = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 44,
+                BackColor = Theme.BgCard,
+                Padding = new Padding(12, 8, 12, 6)
+            };
+
+            _lblLogHeader = new Label
+            {
+                Text = "Log Aktivitas",
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                ForeColor = Theme.TextPrimary,
+                Location = new Point(12, 11),
+                Size = new Size(340, 22)
+            };
+
+            _chkCombined = new CheckBox
+            {
+                Text = "Gabung Semua Log",
+                ForeColor = Theme.TextMuted,
+                Font = new Font("Segoe UI", 8.5f),
+                AutoSize = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(400, 12)
+            };
+            _chkCombined.CheckedChanged += (s, e) =>
+            {
+                _showCombinedLogs = _chkCombined.Checked;
+                RenderSelectedLogView();
+            };
+
+            _btnClearLog = MakeBtn("Bersihkan", Theme.SlateBtn, new Point(544, 8), new Size(88, 28), 8f);
             _btnClearLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnClearLog.Click += (s, e) => { _rtbLog.Clear(); };
+            _btnClearLog.Click += (s, e) => ClearCurrentLogs();
 
-            pnlActions.Controls.AddRange(new Control[] { _btnStart, _btnStop, _btnUpdate, _btnOpenWeb, _btnClearLog });
+            pnlRightHeader.Controls.AddRange(new Control[] { _lblLogHeader, _chkCombined, _btnClearLog });
 
-            // 4. Live Status Highlight Bar
             var pnlLiveBar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 36,
-                BackColor = Theme.BgCard,
-                Padding = new Padding(18, 6, 18, 6)
+                Height = 32,
+                BackColor = Theme.BgSubCard
             };
-            var accentStrip = new Panel { Dock = DockStyle.Left, Width = 5, BackColor = Theme.Emerald };
+            var strip = new Panel { Dock = DockStyle.Left, Width = 4, BackColor = Theme.Emerald };
             _lblLiveStatus = new Label
             {
                 Dock = DockStyle.Fill,
                 Text = "  Menyiapkan aplikasi...",
                 ForeColor = Theme.TextPrimary,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             pnlLiveBar.Controls.Add(_lblLiveStatus);
-            pnlLiveBar.Controls.Add(accentStrip);
+            pnlLiveBar.Controls.Add(strip);
 
-            // 5. Log Viewer Container
-            var pnlLogContainer = new Panel
+            var pnlLogPad = new Panel
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(18, 10, 18, 14),
-                BackColor = Theme.BgWindow
+                Padding = new Padding(10),
+                BackColor = Theme.BgCard
             };
-
             _rtbLog = new RichTextBox
             {
                 Dock = DockStyle.Fill,
@@ -1043,17 +1116,22 @@ namespace BotPiketLauncher
                 WordWrap = true,
                 ScrollBars = RichTextBoxScrollBars.Vertical
             };
-            pnlLogContainer.Controls.Add(_rtbLog);
+            pnlLogPad.Controls.Add(_rtbLog);
 
-            // Add controls in reverse Dock order for Dock.Fill + Dock.Top stacking
-            Controls.Add(pnlLogContainer);
-            Controls.Add(pnlLiveBar);
-            Controls.Add(pnlActions);
-            Controls.Add(pnlMeta);
+            pnlRight.Controls.Add(pnlLogPad);
+            pnlRight.Controls.Add(pnlLiveBar);
+            pnlRight.Controls.Add(pnlRightHeader);
+
+            pnlBody.Controls.Add(pnlRight);
+            pnlBody.Controls.Add(pnlSpacer);
+            pnlBody.Controls.Add(pnlLeft);
+
+            Controls.Add(pnlBody);
+            Controls.Add(pnlToolbar);
             Controls.Add(pnlHeader);
         }
 
-        private Button MakeActionButton(string text, Color bg, Point loc, Size size)
+        private Button MakeBtn(string text, Color bg, Point loc, Size size, float fontPt)
         {
             var btn = new Button
             {
@@ -1063,24 +1141,7 @@ namespace BotPiketLauncher
                 FlatStyle = FlatStyle.Flat,
                 BackColor = bg,
                 ForeColor = Color.White,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            btn.FlatAppearance.BorderSize = 0;
-            return btn;
-        }
-
-        private Button MakeSmallButton(string text, Color bg, Point loc, Size size)
-        {
-            var btn = new Button
-            {
-                Text = text,
-                Location = loc,
-                Size = size,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = bg,
-                ForeColor = Color.White,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Font = new Font("Segoe UI", fontPt, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
             btn.FlatAppearance.BorderSize = 0;
@@ -1089,36 +1150,35 @@ namespace BotPiketLauncher
 
         private async Task InitializeWorkspaceAsync()
         {
-            SetBadge("🟡 Menyiapkan...", Theme.Amber, Color.Black);
-            SetLiveStatus("Memeriksa runtime Node.js & skrip bot...");
-
             RefreshSessionBadge();
 
             await Task.Run(() =>
             {
-                BotRuntime.EnsureCoreScripts(_appDir, AppendLog);
-                _nodeExe = BotRuntime.EnsureNodeRuntime(_appDir, true, AppendLog);
+                BotRuntime.EnsureCoreScripts(_appDir, line => AppendGlobalSystemLog(line));
+                _nodeExe = BotRuntime.EnsureNodeRuntime(_appDir, true, line => AppendGlobalSystemLog(line));
                 if (!string.IsNullOrEmpty(_nodeExe))
                 {
                     _nodeDir = Path.GetDirectoryName(_nodeExe) ?? _appDir;
-                    BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, AppendLog);
+                    BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, line => AppendGlobalSystemLog(line));
                 }
             });
 
             if (string.IsNullOrEmpty(_nodeExe))
             {
-                SetBadge("🔴 Runtime Gagal", Theme.Rose, Color.White);
-                SetLiveStatus("Node.js tidak tersedia dan gagal diunduh.");
+                _lblGlobalBadge.Text = "🔴 Runtime Gagal";
+                _lblGlobalBadge.BackColor = Theme.Rose;
+                _lblGlobalBadge.ForeColor = Color.White;
+                _lblLiveStatus.Text = "  Node.js tidak tersedia dan gagal diunduh.";
                 return;
             }
 
+            _workspaceReady = true;
             await RefreshProfilesAsync();
 
-            _btnStart.Enabled = true;
+            _btnStartAll.Enabled = true;
             _btnUpdate.Enabled = true;
-            SetBadge("⚪ Siap Dijalankan", Theme.SlateBtn, Theme.TextPrimary);
-            SetLiveStatus("Siap. Pilih profil Instagram lalu klik \"Mulai Bot Piket\".");
-            AppendLog("✓ Launcher siap. Folder kerja: " + _appDir);
+            UpdateGlobalHeaderBadge();
+            AppendGlobalSystemLog("✓ Aplikasi siap. Klik 'Mulai' pada akun IG mana saja (bisa dijalankan bersamaan).");
         }
 
         private void RefreshSessionBadge()
@@ -1131,7 +1191,7 @@ namespace BotPiketLauncher
             }
             else
             {
-                _lblWebAccount.Text = "Belum Login Web";
+                _lblWebAccount.Text = "Belum Login";
                 _lblWebAccount.ForeColor = Theme.Amber;
             }
         }
@@ -1139,110 +1199,328 @@ namespace BotPiketLauncher
         private async Task RefreshProfilesAsync()
         {
             var items = await Task.Run(() => BotRuntime.LoadProfiles(_appDir, _nodeExe));
-            _profiles = items;
 
-            string prevName = GetSelectedProfileName();
-            string targetName = !string.IsNullOrEmpty(prevName) ? prevName : _initialProfileArg;
-
-            _cmbProfile.Items.Clear();
-            int selIdx = 0;
-            for (int i = 0; i < _profiles.Count; i++)
+            foreach (var p in items)
             {
-                _cmbProfile.Items.Add(_profiles[i].ComboLabel);
-                if (!string.IsNullOrEmpty(targetName) && _profiles[i].Name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
-                    selIdx = i;
+                WorkerInstance w;
+                if (_workers.TryGetValue(p.Name, out w))
+                {
+                    w.Profile = p;
+                    if (!string.IsNullOrEmpty(p.IgUsername))
+                        w.IgLabel = "@" + p.IgUsername;
+                    if (w.ActiveProcess == null)
+                    {
+                        if (p.IsLocked)
+                        {
+                            w.State = WorkerState.ExternalLock;
+                            w.BadgeText = "🔒 Aktif Luar";
+                            w.LiveStatus = "Sedang berjalan di jendela .bat/CMD lain";
+                        }
+                        else if (w.State == WorkerState.ExternalLock)
+                        {
+                            w.State = WorkerState.Idle;
+                            w.BadgeText = "⚪ Siap";
+                            w.LiveStatus = p.Exists ? "Siap dijalankan" : "Belum login Instagram";
+                        }
+                    }
+                }
+                else
+                {
+                    w = new WorkerInstance
+                    {
+                        Profile = p,
+                        State = p.IsLocked ? WorkerState.ExternalLock : WorkerState.Idle,
+                        BadgeText = p.IsLocked ? "🔒 Aktif Luar" : "⚪ Siap",
+                        LiveStatus = p.IsLocked ? "Sedang berjalan di jendela lain" : (p.Exists ? "Siap dijalankan" : "Belum login IG"),
+                        IgLabel = !string.IsNullOrEmpty(p.IgUsername) ? "@" + p.IgUsername : (p.Exists ? "Tersimpan" : "Belum login")
+                    };
+                    _workers[p.Name] = w;
+                    _workerOrder.Add(p.Name);
+                }
             }
-            if (_cmbProfile.Items.Count > 0)
-                _cmbProfile.SelectedIndex = selIdx;
 
-            if (_profiles.Count > 0 && selIdx < _profiles.Count)
+            if (string.IsNullOrEmpty(_selectedWorkerKey) && _workerOrder.Count > 0)
             {
-                var p = _profiles[selIdx];
-                _lblIgAccount.Text = !string.IsNullOrEmpty(p.IgUsername) ? "@" + p.IgUsername : (p.Exists ? p.DisplayName : "Belum Login IG");
+                _selectedWorkerKey = (!string.IsNullOrEmpty(_initialProfileArg) && _workers.ContainsKey(_initialProfileArg))
+                    ? _initialProfileArg
+                    : _workerOrder[0];
+            }
+
+            RebuildWorkerCards();
+            UpdateGlobalHeaderBadge();
+            RenderSelectedLogView();
+        }
+
+        private void RebuildWorkerCards()
+        {
+            _pnlWorkerList.SuspendLayout();
+            _pnlWorkerList.Controls.Clear();
+
+            int cardWidth = Math.Max(260, _pnlWorkerList.ClientSize.Width - 18);
+
+            foreach (string key in _workerOrder)
+            {
+                WorkerInstance w = _workers[key];
+                bool isSelected = string.Equals(_selectedWorkerKey, key, StringComparison.OrdinalIgnoreCase);
+
+                var card = new Panel
+                {
+                    Width = cardWidth,
+                    Height = 96,
+                    BackColor = isSelected ? Theme.BgCardSelected : Theme.BgCard,
+                    Margin = new Padding(0, 0, 0, 8),
+                    Cursor = Cursors.Hand,
+                    Tag = key
+                };
+
+                var strip = new Panel
+                {
+                    Dock = DockStyle.Left,
+                    Width = 4,
+                    BackColor = isSelected ? Theme.Emerald : Theme.Border
+                };
+
+                var lblTitle = new Label
+                {
+                    Text = w.Profile.DisplayName + (string.IsNullOrEmpty(w.IgLabel) ? "" : " • " + w.IgLabel),
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    ForeColor = Theme.TextPrimary,
+                    Location = new Point(12, 8),
+                    Size = new Size(cardWidth - 115, 20),
+                    Cursor = Cursors.Hand
+                };
+
+                var lblBadge = new Label
+                {
+                    Text = w.BadgeText,
+                    Font = new Font("Segoe UI", 7.5f, FontStyle.Bold),
+                    ForeColor = Color.White,
+                    BackColor = GetBadgeColor(w.State),
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Location = new Point(cardWidth - 98, 8),
+                    Size = new Size(88, 22),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Right
+                };
+
+                var lblStatus = new Label
+                {
+                    Text = w.LiveStatus,
+                    Font = new Font("Segoe UI", 8f),
+                    ForeColor = Theme.TextMuted,
+                    Location = new Point(12, 32),
+                    Size = new Size(cardWidth - 22, 22),
+                    Cursor = Cursors.Hand
+                };
+
+                bool isRunning = IsWorkerRunningState(w);
+                var btnToggle = MakeBtn(
+                    isRunning ? "■ Stop" : (w.State == WorkerState.ExternalLock ? "Terkunci" : "▶ Mulai"),
+                    isRunning ? Theme.Rose : (w.State == WorkerState.ExternalLock ? Theme.SlateBtn : Theme.Emerald),
+                    new Point(12, 59),
+                    new Size(92, 28),
+                    8.5f
+                );
+                btnToggle.Enabled = _workspaceReady && (isRunning || w.State != WorkerState.ExternalLock);
+                string capturedKey = key;
+                btnToggle.Click += async (s, e) =>
+                {
+                    SelectWorker(capturedKey);
+                    await ToggleWorkerAsync(capturedKey);
+                };
+
+                var lblHint = new Label
+                {
+                    Text = isSelected ? "● Log aktif" : "Klik untuk lihat log",
+                    Font = new Font("Segoe UI", 7.5f),
+                    ForeColor = isSelected ? Theme.Emerald : Theme.TextMuted,
+                    Location = new Point(114, 65),
+                    Size = new Size(cardWidth - 124, 18),
+                    TextAlign = ContentAlignment.MiddleRight,
+                    Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                    Cursor = Cursors.Hand
+                };
+
+                EventHandler selectHandler = (s, e) => SelectWorker(capturedKey);
+                card.Click += selectHandler;
+                lblTitle.Click += selectHandler;
+                lblStatus.Click += selectHandler;
+                lblHint.Click += selectHandler;
+
+                card.Controls.AddRange(new Control[] { lblTitle, lblBadge, lblStatus, btnToggle, lblHint, strip });
+
+                w.CardPanel = card;
+                w.LblTitle = lblTitle;
+                w.LblBadge = lblBadge;
+                w.LblStatus = lblStatus;
+                w.BtnToggle = btnToggle;
+
+                _pnlWorkerList.Controls.Add(card);
+            }
+
+            _pnlWorkerList.ResumeLayout();
+        }
+
+        private void ResizeWorkerCards()
+        {
+            int w = Math.Max(260, _pnlWorkerList.ClientSize.Width - 18);
+            foreach (Control c in _pnlWorkerList.Controls)
+            {
+                c.Width = w;
             }
         }
 
-        private ProfileItem GetSelectedProfile()
+        private void UpdateWorkerCardVisual(WorkerInstance w)
         {
-            int idx = _cmbProfile.SelectedIndex;
-            if (idx >= 0 && idx < _profiles.Count) return _profiles[idx];
-            return _profiles.Count > 0 ? _profiles[0] : new ProfileItem { Name = "default", DisplayName = "Utama", Dir = Path.Combine(_appDir, ".chrome_profile") };
-        }
-
-        private string GetSelectedProfileName()
-        {
-            int idx = _cmbProfile.SelectedIndex;
-            if (idx >= 0 && idx < _profiles.Count) return _profiles[idx].Name;
-            return "";
-        }
-
-        private async Task OpenIgLoginDialogAsync()
-        {
-            await RefreshProfilesAsync();
-            using (var dlg = new IgLoginForm(_appDir, _profiles))
+            if (IsDisposed || w == null || w.CardPanel == null) return;
+            if (InvokeRequired)
             {
-                dlg.ShowDialog(this);
-            }
-            await RefreshProfilesAsync();
-        }
-
-        private void PromptAndSaveOrClearSession()
-        {
-            if (_isBotRunning)
-            {
-                MessageBox.Show(this, "Hentikan bot terlebih dahulu sebelum mengganti akun Web.", "Bot Sedang Berjalan", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                BeginInvoke((Action)(() => UpdateWorkerCardVisual(w)));
                 return;
             }
 
-            string currentEmail = BotRuntime.ReadSessionEmail(_appDir);
-            using (var dlg = new WebLoginForm(currentEmail))
+            bool isSelected = string.Equals(_selectedWorkerKey, w.Profile.Name, StringComparison.OrdinalIgnoreCase);
+            w.CardPanel.BackColor = isSelected ? Theme.BgCardSelected : Theme.BgCard;
+            w.LblTitle.Text = w.Profile.DisplayName + (string.IsNullOrEmpty(w.IgLabel) ? "" : " • " + w.IgLabel);
+            w.LblBadge.Text = w.BadgeText;
+            w.LblBadge.BackColor = GetBadgeColor(w.State);
+            w.LblBadge.ForeColor = (w.State == WorkerState.Starting || w.State == WorkerState.Stopping) ? Color.Black : Color.White;
+            w.LblStatus.Text = w.LiveStatus;
+
+            bool isRunning = IsWorkerRunningState(w);
+            w.BtnToggle.Text = isRunning ? "■ Stop" : (w.State == WorkerState.ExternalLock ? "Terkunci" : "▶ Mulai");
+            w.BtnToggle.BackColor = isRunning ? Theme.Rose : (w.State == WorkerState.ExternalLock ? Theme.SlateBtn : Theme.Emerald);
+            w.BtnToggle.Enabled = _workspaceReady && (isRunning || w.State != WorkerState.ExternalLock);
+
+            if (isSelected && !_showCombinedLogs)
             {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    BotRuntime.SafeDelete(Path.Combine(_appDir, ".session.json"));
-                    RefreshSessionBadge();
-                    var startTask = StartBotWithCredentialsAsync(dlg.Email, dlg.Password);
-                    if (startTask == null) return;
-                }
+                _lblLiveStatus.Text = "  [" + w.Profile.DisplayName + "] " + w.LiveStatus;
+            }
+            UpdateGlobalHeaderBadge();
+        }
+
+        private static Color GetBadgeColor(WorkerState state)
+        {
+            switch (state)
+            {
+                case WorkerState.Online: return Theme.Emerald;
+                case WorkerState.Busy: return Theme.Blue;
+                case WorkerState.Starting:
+                case WorkerState.Stopping: return Theme.Amber;
+                case WorkerState.Error: return Theme.Rose;
+                default: return Theme.SlateBtn;
             }
         }
 
-        private async Task CheckUpdateManualAsync()
+        private static bool IsWorkerRunningState(WorkerInstance w)
         {
-            if (_isBotRunning)
+            return w != null && (w.ActiveProcess != null || w.State == WorkerState.Starting || w.State == WorkerState.Online || w.State == WorkerState.Busy || w.State == WorkerState.Stopping);
+        }
+
+        private int CountRunningWorkers()
+        {
+            int count = 0;
+            foreach (var kv in _workers)
             {
-                AppendLog("ℹ️ Bot sedang berjalan; auto-update otomatis aktif saat antrean idle.");
+                if (IsWorkerRunningState(kv.Value)) count++;
+            }
+            return count;
+        }
+
+        private void UpdateGlobalHeaderBadge()
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke((Action)UpdateGlobalHeaderBadge);
                 return;
             }
-            _btnUpdate.Enabled = false;
-            _btnStart.Enabled = false;
-            SetLiveStatus("Memeriksa pembaruan bot dari GitHub...");
-            await Task.Run(() =>
+
+            int running = CountRunningWorkers();
+            if (!_workspaceReady)
             {
-                string updater = Path.Combine(_appDir, "updater.mjs");
-                if (File.Exists(updater))
-                {
-                    BotRuntime.RunHiddenCapture(_nodeExe, "\"updater.mjs\"", _appDir, _nodeDir, AppendLog);
-                    BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, AppendLog);
-                }
-            });
-            _btnUpdate.Enabled = true;
-            _btnStart.Enabled = true;
-            SetLiveStatus("Pengecekan update selesai.");
+                _lblGlobalBadge.Text = "🟡 Menyiapkan...";
+                _lblGlobalBadge.BackColor = Theme.Amber;
+                _lblGlobalBadge.ForeColor = Color.Black;
+            }
+            else if (running > 0)
+            {
+                _lblGlobalBadge.Text = "🟢 " + running + " Bot Aktif";
+                _lblGlobalBadge.BackColor = Theme.Emerald;
+                _lblGlobalBadge.ForeColor = Color.White;
+            }
+            else
+            {
+                _lblGlobalBadge.Text = "⚪ Siap (0 Aktif)";
+                _lblGlobalBadge.BackColor = Theme.SlateBtn;
+                _lblGlobalBadge.ForeColor = Theme.TextPrimary;
+            }
+
+            _btnStopAll.Enabled = running > 0;
+            _btnUpdate.Enabled = _workspaceReady && running == 0 && !_isUpdating;
+            _btnWebLogin.Enabled = running == 0;
+            Text = running > 0
+                ? "Bot Piket ICONNET — (" + running + " Bot Aktif)"
+                : "Bot Piket ICONNET — Multi-Bot Desktop";
         }
 
-        private async Task StartBotAsync()
+        private void SelectWorker(string key)
         {
-            if (_isBotRunning) return;
+            if (string.IsNullOrEmpty(key) || !_workers.ContainsKey(key)) return;
+            _selectedWorkerKey = key;
+            RebuildWorkerCards();
+            RenderSelectedLogView();
+        }
 
+        private async Task ToggleWorkerAsync(string key)
+        {
+            WorkerInstance w;
+            if (!_workers.TryGetValue(key, out w)) return;
+            if (IsWorkerRunningState(w))
+            {
+                await StopWorkerAsync(w);
+                return;
+            }
+            await StartWorkersBatchAsync(new List<WorkerInstance> { w });
+        }
+
+        private async Task StartAllWorkersAsync()
+        {
             await RefreshProfilesAsync();
-            var prof = GetSelectedProfile();
+            var toStart = new List<WorkerInstance>();
+            foreach (string key in _workerOrder)
+            {
+                WorkerInstance w = _workers[key];
+                if (!IsWorkerRunningState(w) && w.State != WorkerState.ExternalLock && w.Profile.Exists)
+                    toStart.Add(w);
+            }
 
-            if (!prof.Exists && _profiles.Count == 1)
+            if (toStart.Count == 0 && _workerOrder.Count > 0)
+            {
+                // Jika belum ada yang login IG sama sekali, mulai dari profil pertama agar diarahkan login
+                WorkerInstance first = _workers[_workerOrder[0]];
+                if (!IsWorkerRunningState(first) && first.State != WorkerState.ExternalLock)
+                    toStart.Add(first);
+            }
+
+            if (toStart.Count == 0)
+            {
+                MessageBox.Show(this, "Semua profil IG sudah berjalan atau terkunci.", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            await StartWorkersBatchAsync(toStart);
+        }
+
+        private async Task StartWorkersBatchAsync(List<WorkerInstance> targets)
+        {
+            if (targets == null || targets.Count == 0) return;
+
+            // Cek jika ada yang belum login IG sama sekali
+            if (targets.Count == 1 && !targets[0].Profile.Exists)
             {
                 var askIg = MessageBox.Show(
                     this,
-                    "Profil Instagram belum pernah login di folder ini.\nApakah Anda ingin login akun Instagram terlebih dahulu?",
+                    "Profil \"" + targets[0].Profile.DisplayName + "\" belum pernah login Instagram.\nLogin ke akun Instagram sekarang?",
                     "Login Instagram Diperlukan",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
@@ -1251,32 +1529,21 @@ namespace BotPiketLauncher
                 {
                     await OpenIgLoginDialogAsync();
                     await RefreshProfilesAsync();
-                    prof = GetSelectedProfile();
+                    if (!_workers.ContainsKey(targets[0].Profile.Name)) return;
+                    targets[0] = _workers[targets[0].Profile.Name];
                 }
-            }
-
-            if (prof.IsLocked)
-            {
-                MessageBox.Show(
-                    this,
-                    "Profil \"" + prof.DisplayName + "\" sedang aktif di jendela lain. Pilih profil IG lain atau tutup bot lama.",
-                    "Profil Sedang Dipakai",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning
-                );
-                return;
             }
 
             string email = "";
             string password = "";
-            string existingSessionEmail = BotRuntime.ReadSessionEmail(_appDir);
-            if (string.IsNullOrEmpty(existingSessionEmail))
+            bool needsWebLogin = string.IsNullOrEmpty(BotRuntime.ReadSessionEmail(_appDir));
+            if (needsWebLogin)
             {
                 using (var dlg = new WebLoginForm(""))
                 {
                     if (dlg.ShowDialog(this) != DialogResult.OK)
                     {
-                        AppendLog("⚠️ Start dibatalkan karena akun Web Absen belum login.");
+                        AppendGlobalSystemLog("⚠️ Start dibatalkan karena akun Web Absen belum login.");
                         return;
                     }
                     email = dlg.Email;
@@ -1284,44 +1551,76 @@ namespace BotPiketLauncher
                 }
             }
 
-            await StartBotWithCredentialsAsync(email, password);
+            // Cek update sekali saja sebelum batch start jika belum ada worker berjalan
+            if (CountRunningWorkers() == 0 && File.Exists(Path.Combine(_appDir, "updater.mjs")))
+            {
+                _isUpdating = true;
+                UpdateGlobalHeaderBadge();
+                _lblLiveStatus.Text = "  Memeriksa pembaruan bot dari GitHub...";
+                await Task.Run(() =>
+                {
+                    BotRuntime.RunHiddenCapture(_nodeExe, "\"updater.mjs\"", _appDir, _nodeDir, line => AppendGlobalSystemLog(line));
+                    BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, line => AppendGlobalSystemLog(line));
+                });
+                _isUpdating = false;
+                UpdateGlobalHeaderBadge();
+            }
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                WorkerInstance w = targets[i];
+                if (IsWorkerRunningState(w) || w.State == WorkerState.ExternalLock) continue;
+
+                string eArg = (i == 0 && needsWebLogin) ? email : "";
+                string pArg = (i == 0 && needsWebLogin) ? password : "";
+                LaunchWorkerBackground(w, eArg, pArg);
+
+                // Jika worker pertama sedang login Web Absen pertama kali, tunggu .session.json terbentuk sebelum start worker ke-2/ke-3
+                if (i == 0 && needsWebLogin && targets.Count > 1)
+                {
+                    await WaitForSessionFileAsync(12000);
+                    RefreshSessionBadge();
+                }
+                else if (i + 1 < targets.Count)
+                {
+                    await Task.Delay(700);
+                }
+            }
         }
 
-        private async Task StartBotWithCredentialsAsync(string authEmail, string authPassword)
+        private static async Task WaitForSessionFileAsync(int maxWaitMs)
         {
-            if (_isBotRunning) return;
-            var prof = GetSelectedProfile();
-
-            _isBotRunning = true;
-            _stopRequested = false;
-            _btnStart.Enabled = false;
-            _btnUpdate.Enabled = false;
-            _cmbProfile.Enabled = false;
-            _btnWebLogin.Enabled = false;
-            _btnStop.Enabled = true;
-
-            Text = "Bot Piket ICONNET — [" + prof.TitleDisplay + "]";
-            SetBadge("🟡 Memulai Bot...", Theme.Amber, Color.Black);
-            SetLiveStatus("Memeriksa update & menjalankan bot (" + prof.TitleDisplay + ")...");
-
-            string emailOnce = authEmail;
-            string passOnce = authPassword;
-
-            await Task.Run(() =>
+            int elapsed = 0;
+            while (elapsed < maxWaitMs)
             {
-                while (!_stopRequested)
-                {
-                    string updater = Path.Combine(_appDir, "updater.mjs");
-                    if (File.Exists(updater))
-                    {
-                        BotRuntime.RunHiddenCapture(_nodeExe, "\"updater.mjs\"", _appDir, _nodeDir, AppendLog);
-                        BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, AppendLog);
-                    }
+                await Task.Delay(400);
+                elapsed += 400;
+                // Stop waiting once any .session.json exists
+                string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                if (!string.IsNullOrEmpty(BotRuntime.ReadSessionEmail(appDir)))
+                    return;
+            }
+        }
 
+        private void LaunchWorkerBackground(WorkerInstance w, string authEmail, string authPassword)
+        {
+            w.StopRequested = false;
+            w.State = WorkerState.Starting;
+            w.BadgeText = "🟡 Memulai";
+            w.LiveStatus = "Menjalankan runner...";
+            UpdateWorkerCardVisual(w);
+
+            string emailOnce = authEmail ?? "";
+            string passOnce = authPassword ?? "";
+
+            Task.Run(() =>
+            {
+                while (!w.StopRequested)
+                {
                     var psi = new ProcessStartInfo
                     {
                         FileName = _nodeExe,
-                        Arguments = "\"runner.mjs\" --profile=\"" + prof.Name + "\"",
+                        Arguments = "\"runner.mjs\" --profile=\"" + w.Profile.Name + "\"",
                         WorkingDirectory = _appDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
@@ -1348,66 +1647,73 @@ namespace BotPiketLauncher
                     {
                         if (proc == null)
                         {
-                            AppendLog("❌ Gagal menjalankan node runner.mjs.");
+                            AppendWorkerLog(w, "❌ Gagal menjalankan runner.mjs.");
+                            w.State = WorkerState.Error;
+                            w.BadgeText = "🔴 Gagal";
                             break;
                         }
 
-                        _activeBotProc = proc;
-                        proc.OutputDataReceived += (s, e) => { if (e.Data != null) HandleRunnerOutputLine(e.Data); };
-                        proc.ErrorDataReceived += (s, e) => { if (e.Data != null) HandleRunnerOutputLine(e.Data); };
+                        w.ActiveProcess = proc;
+                        SafeUi(() => UpdateWorkerCardVisual(w));
+
+                        proc.OutputDataReceived += (s, e) => { if (e.Data != null) HandleWorkerOutput(w, e.Data); };
+                        proc.ErrorDataReceived += (s, e) => { if (e.Data != null) HandleWorkerOutput(w, e.Data); };
                         proc.BeginOutputReadLine();
                         proc.BeginErrorReadLine();
                         proc.WaitForExit();
 
                         int code = proc.ExitCode;
-                        _activeBotProc = null;
+                        w.ActiveProcess = null;
 
-                        if (!_stopRequested && code == BotRuntime.RestartExitCode)
+                        if (!w.StopRequested && code == BotRuntime.RestartExitCode)
                         {
-                            AppendLog("🔄 [UPDATE] Memuat ulang bot dengan versi terbaru...");
+                            w.State = WorkerState.Starting;
+                            w.BadgeText = "🟡 Restart";
+                            w.LiveStatus = "Auto-update selesai, memulai ulang...";
+                            AppendWorkerLog(w, "🔄 [UPDATE] Memuat ulang bot dengan versi terbaru...");
+                            UpdateWorkerCardVisual(w);
                             Thread.Sleep(1500);
                             continue;
                         }
 
-                        AppendLog("ℹ️ Bot berhenti (kode keluar: " + code + ").");
+                        if (w.StopRequested)
+                        {
+                            w.State = WorkerState.Idle;
+                            w.BadgeText = "⚪ Siap";
+                            w.LiveStatus = "Dihentikan oleh pengguna";
+                            AppendWorkerLog(w, "ℹ️ Bot dihentikan.");
+                        }
+                        else
+                        {
+                            w.State = code == 0 ? WorkerState.Idle : WorkerState.Error;
+                            w.BadgeText = code == 0 ? "⚪ Siap" : "🔴 Berhenti";
+                            w.LiveStatus = "Berhenti (kode: " + code + ")";
+                            AppendWorkerLog(w, "ℹ️ Bot berhenti (kode keluar: " + code + ").");
+                        }
                         break;
                     }
                 }
+
+                w.ActiveProcess = null;
+                SafeUi(() =>
+                {
+                    RefreshSessionBadge();
+                    UpdateWorkerCardVisual(w);
+                });
             });
-
-            _isBotRunning = false;
-            _activeBotProc = null;
-            _btnStart.Enabled = true;
-            _btnUpdate.Enabled = true;
-            _cmbProfile.Enabled = true;
-            _btnWebLogin.Enabled = true;
-            _btnStop.Enabled = false;
-            Text = "Bot Piket ICONNET — Desktop Controller";
-
-            if (_stopRequested)
-            {
-                SetBadge("⚪ Dihentikan", Theme.SlateBtn, Theme.TextPrimary);
-                SetLiveStatus("Bot dihentikan oleh pengguna.");
-            }
-            else
-            {
-                SetBadge("🔴 Berhenti", Theme.Rose, Color.White);
-                SetLiveStatus("Bot berhenti. Cek log di bawah untuk detail.");
-            }
-            RefreshSessionBadge();
-            await RefreshProfilesAsync();
         }
 
-        private async Task StopBotAsync()
+        private async Task StopWorkerAsync(WorkerInstance w)
         {
-            if (!_isBotRunning) return;
-            _stopRequested = true;
-            _btnStop.Enabled = false;
-            SetBadge("🟡 Menghentikan...", Theme.Amber, Color.Black);
-            SetLiveStatus("Menutup bot & menandai status Offline di server...");
-            AppendLog("🛑 Menghentikan bot secara aman...");
+            if (w == null || !IsWorkerRunningState(w)) return;
+            w.StopRequested = true;
+            w.State = WorkerState.Stopping;
+            w.BadgeText = "🟡 Menutup";
+            w.LiveStatus = "Menandai offline & menutup Chrome...";
+            AppendWorkerLog(w, "🛑 Menghentikan bot secara aman...");
+            UpdateWorkerCardVisual(w);
 
-            var proc = _activeBotProc;
+            var proc = w.ActiveProcess;
             if (proc != null)
             {
                 await Task.Run(() =>
@@ -1446,7 +1752,20 @@ namespace BotPiketLauncher
             }
         }
 
-        private void HandleRunnerOutputLine(string rawLine)
+        private async Task StopAllWorkersAsync()
+        {
+            var tasks = new List<Task>();
+            foreach (string key in _workerOrder)
+            {
+                WorkerInstance w = _workers[key];
+                if (IsWorkerRunningState(w))
+                    tasks.Add(StopWorkerAsync(w));
+            }
+            if (tasks.Count > 0)
+                await Task.WhenAll(tasks.ToArray());
+        }
+
+        private void HandleWorkerOutput(WorkerInstance w, string rawLine)
         {
             if (rawLine == null) return;
             string line = rawLine.TrimEnd('\r', '\n');
@@ -1454,13 +1773,23 @@ namespace BotPiketLauncher
             if (line.StartsWith("[GUI_STATUS] "))
             {
                 string st = line.Substring("[GUI_STATUS] ".Length).Trim();
-                SetLiveStatus(st);
+                w.LiveStatus = st;
                 if (st.Contains("Memantau") || st.Contains("Menunggu antrean"))
-                    SetBadge("🟢 Bot Aktif Online", Theme.Emerald, Color.White);
+                {
+                    w.State = WorkerState.Online;
+                    w.BadgeText = "🟢 Online";
+                }
                 else if (st.Contains("Memproses") || st.Contains("Membalas") || st.Contains("Mengetik"))
-                    SetBadge("🔵 Memproses Tiket", Theme.Blue, Color.White);
+                {
+                    w.State = WorkerState.Busy;
+                    w.BadgeText = "🔵 Aktif";
+                }
                 else if (st.Contains("⚠️") || st.Contains("Belum login"))
-                    SetBadge("🟡 Perhatian", Theme.Amber, Color.Black);
+                {
+                    w.State = WorkerState.Starting;
+                    w.BadgeText = "🟡 Login IG";
+                }
+                UpdateWorkerCardVisual(w);
                 return;
             }
 
@@ -1470,104 +1799,270 @@ namespace BotPiketLauncher
                 if (meta.StartsWith("email="))
                 {
                     string em = meta.Substring("email=".Length).Trim();
-                    BeginInvoke((Action)(() =>
+                    SafeUi(() =>
                     {
                         _lblWebAccount.Text = string.IsNullOrEmpty(em) ? "Aktif" : em;
                         _lblWebAccount.ForeColor = Theme.Emerald;
-                    }));
+                    });
                 }
                 else if (meta.StartsWith("ig="))
                 {
                     string ig = meta.Substring("ig=".Length).Trim();
-                    BeginInvoke((Action)(() =>
-                    {
-                        _lblIgAccount.Text = "@" + ig;
-                        _lblIgAccount.ForeColor = Theme.Emerald;
-                    }));
+                    w.IgLabel = "@" + ig;
+                    UpdateWorkerCardVisual(w);
                 }
                 return;
             }
 
             if (line.Contains("Bot Piket Online") || line.Contains("Memantau antrean"))
-                SetBadge("🟢 Bot Aktif Online", Theme.Emerald, Color.White);
+            {
+                w.State = WorkerState.Online;
+                w.BadgeText = "🟢 Online";
+                w.LiveStatus = "Memantau antrean tiket...";
+                UpdateWorkerCardVisual(w);
+            }
             else if (line.Contains("Gagal login Neon Auth") || line.Contains("Kedaluwarsa"))
             {
                 BotRuntime.SafeDelete(Path.Combine(_appDir, ".session.json"));
-                BeginInvoke((Action)RefreshSessionBadge);
-                SetBadge("🔴 Login Web Gagal", Theme.Rose, Color.White);
+                SafeUi(RefreshSessionBadge);
+                w.State = WorkerState.Error;
+                w.BadgeText = "🔴 Auth";
+                UpdateWorkerCardVisual(w);
             }
 
             if (!string.IsNullOrWhiteSpace(line))
-                AppendLog(line);
+                AppendWorkerLog(w, line);
         }
 
-        private void SetBadge(string text, Color bg, Color fg)
+        private void SafeUi(Action action)
         {
-            if (IsDisposed) return;
-            if (InvokeRequired)
+            if (IsDisposed || !IsHandleCreated || action == null) return;
+            try
             {
-                BeginInvoke((Action)(() => SetBadge(text, bg, fg)));
-                return;
+                if (InvokeRequired) BeginInvoke(action);
+                else action();
             }
-            _lblStatusBadge.Text = text;
-            _lblStatusBadge.BackColor = bg;
-            _lblStatusBadge.ForeColor = fg;
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
-        private void SetLiveStatus(string text)
+        private void AppendGlobalSystemLog(string line)
         {
-            if (IsDisposed) return;
-            if (InvokeRequired)
+            if (string.IsNullOrWhiteSpace(line)) return;
+            var entry = CreateLogEntry("SYSTEM", line);
+            lock (_logLock)
             {
-                BeginInvoke((Action)(() => SetLiveStatus(text)));
-                return;
+                _combinedLogs.Add(entry);
+                if (_combinedLogs.Count > 2000) _combinedLogs.RemoveAt(0);
+                if (_workerOrder.Count > 0 && _workers.ContainsKey(_workerOrder[0]))
+                {
+                    var w0 = _workers[_workerOrder[0]];
+                    w0.Logs.Add(entry);
+                    if (w0.Logs.Count > 1200) w0.Logs.RemoveAt(0);
+                }
             }
-            _lblLiveStatus.Text = "  " + text;
+            PushLogEntryToUi("SYSTEM", entry);
         }
 
-        private void AppendLog(string line)
+        private void AppendWorkerLog(WorkerInstance w, string line)
         {
-            if (IsDisposed || string.IsNullOrEmpty(line)) return;
-            if (InvokeRequired)
+            if (w == null || string.IsNullOrWhiteSpace(line)) return;
+            var entry = CreateLogEntry(w.Profile.DisplayName, line);
+            lock (_logLock)
             {
-                BeginInvoke((Action)(() => AppendLog(line)));
-                return;
+                w.Logs.Add(entry);
+                if (w.Logs.Count > 1200) w.Logs.RemoveAt(0);
+                _combinedLogs.Add(entry);
+                if (_combinedLogs.Count > 2500) _combinedLogs.RemoveAt(0);
             }
+            PushLogEntryToUi(w.Profile.Name, entry);
+        }
 
-            if (_rtbLog.Lines.Length > 1500)
-            {
-                _rtbLog.Clear();
-            }
-
+        private static LogEntry CreateLogEntry(string tag, string line)
+        {
             Color col = Theme.TextPrimary;
             if (line.Contains("❌") || line.Contains("[ERROR]") || line.Contains("GAGAL") || line.Contains("⛔"))
-                col = Color.FromArgb(251, 113, 133); // rose-400
+                col = Color.FromArgb(251, 113, 133);
             else if (line.Contains("✓") || line.Contains("✅") || line.Contains("Berhasil"))
-                col = Color.FromArgb(52, 211, 153);  // emerald-400
+                col = Color.FromArgb(52, 211, 153);
             else if (line.Contains("⚠️") || line.Contains("[UPDATE]") || line.Contains("[SETUP]"))
-                col = Color.FromArgb(251, 191, 36);  // amber-400
+                col = Color.FromArgb(251, 191, 36);
             else if (line.Contains("[INFO]") || line.Contains("[AUTH]") || line.Contains("[IG]"))
-                col = Color.FromArgb(96, 165, 250);  // blue-400
+                col = Color.FromArgb(96, 165, 250);
 
-            string stamp = "[" + DateTime.Now.ToString("HH:mm:ss") + "] ";
-            _rtbLog.SelectionStart = _rtbLog.TextLength;
-            _rtbLog.SelectionLength = 0;
-            _rtbLog.SelectionColor = Theme.TextMuted;
-            _rtbLog.AppendText(stamp);
+            return new LogEntry
+            {
+                Timestamp = DateTime.Now.ToString("HH:mm:ss"),
+                WorkerTag = tag,
+                Text = line,
+                Color = col
+            };
+        }
 
-            _rtbLog.SelectionColor = col;
-            _rtbLog.AppendText(line + Environment.NewLine);
+        private void PushLogEntryToUi(string workerKey, LogEntry entry)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke((Action)(() => PushLogEntryToUi(workerKey, entry)));
+                return;
+            }
+
+            bool matchesView = _showCombinedLogs
+                || workerKey == "SYSTEM"
+                || string.Equals(_selectedWorkerKey, workerKey, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesView) return;
+
+            if (_rtbLog.Lines.Length > 1500)
+                _rtbLog.Clear();
+
+            AppendEntryToRichTextBox(entry, _showCombinedLogs);
             _rtbLog.SelectionStart = _rtbLog.TextLength;
             _rtbLog.ScrollToCaret();
         }
 
+        private void RenderSelectedLogView()
+        {
+            if (IsDisposed) return;
+            _rtbLog.Clear();
+
+            List<LogEntry> snapshot;
+            string headerText = "Log Aktivitas";
+
+            lock (_logLock)
+            {
+                if (_showCombinedLogs)
+                {
+                    headerText = "Log Gabungan (Semua Akun IG)";
+                    snapshot = new List<LogEntry>(_combinedLogs);
+                    if (_workspaceReady)
+                        _lblLiveStatus.Text = "  Menampilkan log gabungan semua bot (" + CountRunningWorkers() + " aktif)";
+                }
+                else if (!string.IsNullOrEmpty(_selectedWorkerKey) && _workers.ContainsKey(_selectedWorkerKey))
+                {
+                    var w = _workers[_selectedWorkerKey];
+                    headerText = "Log: " + w.Profile.TitleDisplay;
+                    snapshot = new List<LogEntry>(w.Logs);
+                    _lblLiveStatus.Text = "  [" + w.Profile.DisplayName + "] " + w.LiveStatus;
+                }
+                else
+                {
+                    snapshot = new List<LogEntry>(_combinedLogs);
+                }
+            }
+
+            _lblLogHeader.Text = headerText;
+            foreach (var entry in snapshot)
+            {
+                AppendEntryToRichTextBox(entry, _showCombinedLogs);
+            }
+            _rtbLog.SelectionStart = _rtbLog.TextLength;
+            _rtbLog.ScrollToCaret();
+        }
+
+        private void AppendEntryToRichTextBox(LogEntry entry, bool includeTag)
+        {
+            _rtbLog.SelectionStart = _rtbLog.TextLength;
+            _rtbLog.SelectionLength = 0;
+            _rtbLog.SelectionColor = Theme.TextMuted;
+            _rtbLog.AppendText("[" + entry.Timestamp + "] ");
+
+            if (includeTag && !string.IsNullOrEmpty(entry.WorkerTag))
+            {
+                _rtbLog.SelectionColor = Color.FromArgb(167, 139, 250);
+                _rtbLog.AppendText("[" + entry.WorkerTag + "] ");
+            }
+
+            _rtbLog.SelectionColor = entry.Color;
+            _rtbLog.AppendText(entry.Text + Environment.NewLine);
+        }
+
+        private void ClearCurrentLogs()
+        {
+            lock (_logLock)
+            {
+                if (_showCombinedLogs)
+                    _combinedLogs.Clear();
+                else if (!string.IsNullOrEmpty(_selectedWorkerKey) && _workers.ContainsKey(_selectedWorkerKey))
+                    _workers[_selectedWorkerKey].Logs.Clear();
+            }
+            _rtbLog.Clear();
+        }
+
+        private async Task OpenIgLoginDialogAsync()
+        {
+            await RefreshProfilesAsync();
+            var list = new List<ProfileItem>();
+            foreach (string k in _workerOrder) list.Add(_workers[k].Profile);
+
+            using (var dlg = new IgLoginForm(_appDir, list))
+            {
+                dlg.ShowDialog(this);
+            }
+            await RefreshProfilesAsync();
+        }
+
+        private void PromptAndChangeWebAccount()
+        {
+            if (CountRunningWorkers() > 0)
+            {
+                MessageBox.Show(this, "Hentikan semua bot terlebih dahulu sebelum mengganti akun Web.", "Bot Masih Aktif", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string currentEmail = BotRuntime.ReadSessionEmail(_appDir);
+            using (var dlg = new WebLoginForm(currentEmail))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    BotRuntime.SafeDelete(Path.Combine(_appDir, ".session.json"));
+                    RefreshSessionBadge();
+                    if (_workerOrder.Count > 0)
+                    {
+                        var target = !string.IsNullOrEmpty(_selectedWorkerKey) && _workers.ContainsKey(_selectedWorkerKey)
+                            ? _workers[_selectedWorkerKey]
+                            : _workers[_workerOrder[0]];
+                        LaunchWorkerBackground(target, dlg.Email, dlg.Password);
+                    }
+                }
+            }
+        }
+
+        private async Task CheckUpdateManualAsync()
+        {
+            if (CountRunningWorkers() > 0)
+            {
+                MessageBox.Show(this, "Bot sedang berjalan; auto-update berjalan otomatis di background saat antrean idle.", "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            _isUpdating = true;
+            UpdateGlobalHeaderBadge();
+            _lblLiveStatus.Text = "  Memeriksa pembaruan bot dari GitHub...";
+
+            await Task.Run(() =>
+            {
+                string updater = Path.Combine(_appDir, "updater.mjs");
+                if (File.Exists(updater))
+                {
+                    BotRuntime.RunHiddenCapture(_nodeExe, "\"updater.mjs\"", _appDir, _nodeDir, line => AppendGlobalSystemLog(line));
+                    BotRuntime.EnsureNpmDependencies(_appDir, _nodeDir, line => AppendGlobalSystemLog(line));
+                }
+            });
+
+            _isUpdating = false;
+            UpdateGlobalHeaderBadge();
+            _lblLiveStatus.Text = "  Pengecekan update selesai.";
+        }
+
         private async void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
-            if (_isBotRunning && !_stopRequested)
+            if (CountRunningWorkers() > 0)
             {
                 var res = MessageBox.Show(
                     this,
-                    "Bot Piket masih sedang berjalan.\nHentikan bot secara aman dan tutup aplikasi?",
+                    "Masih ada bot piket yang aktif berjalan.\nHentikan semua bot secara aman dan tutup aplikasi?",
                     "Konfirmasi Keluar",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
@@ -1578,7 +2073,7 @@ namespace BotPiketLauncher
                     return;
                 }
                 e.Cancel = true;
-                await StopBotAsync();
+                await StopAllWorkersAsync();
                 Close();
             }
         }
@@ -1586,8 +2081,28 @@ namespace BotPiketLauncher
 
     internal static class Program
     {
+        private const string SingleInstanceMutexName = @"Local\BotPiketICONNET_SingleGuiInstance";
+        private const int SwRestore = 9;
+
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [STAThread]
         private static void Main(string[] args)
@@ -1613,7 +2128,6 @@ namespace BotPiketLauncher
             {
                 using (var form = new MainForm(appDir, cliProfile, appIcon))
                 {
-                    // Verify form construction, DPI scaling, and controls without blocking
                     IntPtr handle = form.Handle;
                     if (handle == IntPtr.Zero) Environment.Exit(1);
                 }
@@ -1631,7 +2145,37 @@ namespace BotPiketLauncher
                 return;
             }
 
-            Application.Run(new MainForm(appDir, cliProfile, appIcon));
+            bool createdNew;
+            using (var mutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    FocusExistingGuiWindow();
+                    return;
+                }
+                Application.Run(new MainForm(appDir, cliProfile, appIcon));
+            }
+        }
+
+        private static void FocusExistingGuiWindow()
+        {
+            try
+            {
+                EnumWindows((hWnd, lParam) =>
+                {
+                    var sb = new StringBuilder(256);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (title.StartsWith("Bot Piket ICONNET", StringComparison.Ordinal))
+                    {
+                        ShowWindow(hWnd, SwRestore);
+                        SetForegroundWindow(hWnd);
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
         }
 
         private static bool HasFlag(string[] args, string flag)
