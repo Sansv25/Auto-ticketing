@@ -399,6 +399,9 @@ async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
 
         const payload = await res.json().catch(() => null);
         if (res.ok && payload?.notified) {
+          if (payload?.forwardedToUser) {
+            await broadcastTicketEvent('update', ticketId);
+          }
           return true;
         }
         const reason = String(payload?.reason || '');
