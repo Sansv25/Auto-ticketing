@@ -97,12 +97,12 @@ Write-Host "Generating icons..."
 New-BadgeIcon -OutPath $IconBot -BgStart ([System.Drawing.Color]::FromArgb(37, 99, 235)) -BgEnd ([System.Drawing.Color]::FromArgb(16, 185, 129)) -GlyphText "BOT"
 New-BadgeIcon -OutPath $IconLogin -BgStart ([System.Drawing.Color]::FromArgb(225, 29, 72)) -BgEnd ([System.Drawing.Color]::FromArgb(245, 158, 11)) -GlyphText "IG"
 
-Write-Host "Compiling BotPiketICONNET.exe..."
-& $Csc /nologo /optimize+ /platform:anycpu /target:exe /win32icon:"$IconBot" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /out:"$OutBotExe" "$LauncherCs"
+Write-Host "Compiling BotPiketICONNET.exe (WinForms GUI)..."
+& $Csc /nologo /optimize+ /platform:anycpu /target:winexe /win32icon:"$IconBot" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /out:"$OutBotExe" "$LauncherCs"
 if ($LASTEXITCODE -ne 0) { throw "Gagal compile BotPiketICONNET.exe" }
 
-Write-Host "Compiling LoginInstagram.exe..."
-& $Csc /nologo /optimize+ /platform:anycpu /target:exe /win32icon:"$IconLogin" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /out:"$OutLoginExe" "$LauncherCs"
+Write-Host "Compiling LoginInstagram.exe (WinForms GUI)..."
+& $Csc /nologo /optimize+ /platform:anycpu /target:winexe /win32icon:"$IconLogin" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /out:"$OutLoginExe" "$LauncherCs"
 if ($LASTEXITCODE -ne 0) { throw "Gagal compile LoginInstagram.exe" }
 
 Write-Host "Berhasil:"

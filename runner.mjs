@@ -153,6 +153,10 @@ async function detectInstagramIdentity(page) {
       igUserId: myIgUserId,
       igUsername: myIgUsername,
     });
+    if (IS_GUI_MODE && myIgUsername && myIgUsername !== lastGuiIgMeta) {
+      lastGuiIgMeta = myIgUsername;
+      originalLog(`[GUI_META] ig=${myIgUsername}`);
+    }
 
     return { loggedIn: true, igUserId: myIgUserId, igUsername: myIgUsername };
   } catch {
@@ -473,11 +477,16 @@ async function retryPendingWaGroupNotifications() {
 }
 
 // Utilitas Logging Bersih & Anti-Spam
+const IS_GUI_MODE = process.env.BOT_GUI === '1';
 const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let spinnerIdx = 0;
 let lastReportedChatSig = '';
+let lastGuiStatusText = '';
+let lastGuiStatusAt = 0;
+let lastGuiIgMeta = '';
 
 function clearStatusLine() {
+  if (IS_GUI_MODE) return;
   if (process.stdout.isTTY) {
     process.stdout.write('\r\x1b[2K');
   } else {
@@ -517,6 +526,15 @@ function logEvent(...args) {
 }
 
 function updateStatusLine(text) {
+  if (IS_GUI_MODE) {
+    const now = Date.now();
+    if (text !== lastGuiStatusText || now - lastGuiStatusAt > 5000) {
+      lastGuiStatusText = text;
+      lastGuiStatusAt = now;
+      originalLog(`[GUI_STATUS] ${text}`);
+    }
+    return;
+  }
   const spinner = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
   const time = new Date().toLocaleTimeString();
   const width = process.stdout.columns || 80;
@@ -1847,6 +1865,9 @@ async function ensureAuthenticated() {
       if (restored.ok) {
         myUserEmail = restored.email || cloud.getCachedUserEmail();
         console.log(`[AUTH] Sesi Neon Auth aktif untuk: ${myUserEmail || 'Petugas Piket'}`);
+        if (IS_GUI_MODE && myUserEmail) {
+          originalLog(`[GUI_META] email=${myUserEmail}`);
+        }
         await syncRemoteConfig();
         return;
       }
@@ -1878,24 +1899,32 @@ async function ensureAuthenticated() {
     }
   }
 
-  console.log('\n======================================================');
-  console.log('  SETUP PERANGKAT BARU: LOGIN SISTEM PIKET (CLOUDFLARE)');
-  console.log('======================================================');
-  console.log('Konfigurasi .env & Kunci AI akan otomatis diunduh dari server Neon.');
-  console.log('Masukkan Email & Password akun web Absensi Piket Anda (cukup 1 kali):');
-  console.log('(Catatan: Jika akun Anda pakai Login Google, buat password dulu di menu Web -> Profil Saya -> Keamanan & Password Akun)');
+  let email = (process.env.BOT_AUTH_EMAIL || '').trim();
+  let password = process.env.BOT_AUTH_PASSWORD || '';
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+  if (!email || !password) {
+    console.log('\n======================================================');
+    console.log('  SETUP PERANGKAT BARU: LOGIN SISTEM PIKET (CLOUDFLARE)');
+    console.log('======================================================');
+    console.log('Konfigurasi .env & Kunci AI akan otomatis diunduh dari server Neon.');
+    console.log('Masukkan Email & Password akun web Absensi Piket Anda (cukup 1 kali):');
+    console.log('(Catatan: Jika akun Anda pakai Login Google, buat password dulu di menu Web -> Profil Saya -> Keamanan & Password Akun)');
 
-  const email = await ask('Email: ');
-  const password = await ask('Password: ');
-  rl.close();
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+
+    email = await ask('Email: ');
+    password = await ask('Password: ');
+    rl.close();
+  }
 
   try {
     const sessionObj = await cloud.signInWithEmailPassword(email, password);
     myUserEmail = sessionObj.user;
     console.log(`✓ Berhasil login Neon Auth sebagai: ${myUserEmail}\n`);
+    if (IS_GUI_MODE && myUserEmail) {
+      originalLog(`[GUI_META] email=${myUserEmail}`);
+    }
     await syncRemoteConfig();
   } catch (err) {
     console.error('❌ Gagal login Neon Auth:', err?.message || 'Kredensial tidak valid');
@@ -4934,6 +4963,18 @@ async function startBotLoop() {
 
   await ensureAuthenticated();
 
+  if (IS_GUI_MODE) {
+    try {
+      process.stdin.setEncoding('utf-8');
+      process.stdin.resume();
+      process.stdin.on('data', (chunk) => {
+        if (String(chunk || '').includes('__BOT_STOP__')) {
+          cleanup();
+        }
+      });
+    } catch { }
+  }
+
   // Buka thread DM & deteksi identitas akun Instagram (cookie ds_user_id) saat startup
   try {
     const page = await getDirectThreadPage();
@@ -5030,7 +5071,7 @@ async function startBotLoop() {
         await new Promise((r) => setTimeout(r, 1000));
         releaseProfileLock(getProfileDir());
 
-        if (process.env.BOT_LAUNCHER === 'bat') {
+        if (process.env.BOT_LAUNCHER === 'bat' || process.env.BOT_LAUNCHER === 'gui') {
           process.exit(42);
         }
 
