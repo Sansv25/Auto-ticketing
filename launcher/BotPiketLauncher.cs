@@ -89,7 +89,6 @@ namespace BotPiketLauncher
         // UI Card references
         public Panel CardPanel;
         public Label LblTitle;
-        public Label LblSub;
         public Label LblBadge;
         public Label LblStatus;
         public Button BtnToggle;
@@ -663,23 +662,34 @@ namespace BotPiketLauncher
     {
         private readonly string _appDir;
         private readonly List<ProfileItem> _profiles;
+        private readonly bool _autoCloseOnSuccess;
+
+        private readonly RadioButton _rbExisting;
+        private readonly RadioButton _rbCreateNew;
+        private readonly Label _lblSlot;
         private readonly ComboBox _cmbSlot;
+        private readonly Label _lblNew;
         private readonly TextBox _txtNewSlot;
+        private readonly Label _lblNewHint;
         private readonly Label _lblStatus;
+        private readonly Button _btnClose;
         private readonly Button _btnOpenChrome;
         private bool _launching;
 
-        public IgLoginForm(string appDir, List<ProfileItem> profiles)
+        public string SavedProfileLabel { get; private set; }
+
+        public IgLoginForm(string appDir, List<ProfileItem> profiles, bool autoCloseOnSuccess = false)
         {
             _appDir = appDir;
             _profiles = profiles ?? new List<ProfileItem>();
+            _autoCloseOnSuccess = autoCloseOnSuccess;
 
-            Text = "Login Akun Instagram (Multi-Akun) - ICONNET";
+            Text = "Login Akun Instagram - Bot Piket ICONNET";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(460, 295);
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(500, 315);
             BackColor = Theme.BgCard;
             ForeColor = Theme.TextPrimary;
             Font = new Font("Segoe UI", 9.5f);
@@ -687,53 +697,88 @@ namespace BotPiketLauncher
             var lblTitle = new Label
             {
                 Text = "Login Akun Instagram Pelapor",
-                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
-                Location = new Point(22, 18),
+                Font = new Font("Segoe UI", 12f, FontStyle.Bold),
+                Location = new Point(22, 16),
                 AutoSize = true
             };
 
             var lblDesc = new Label
             {
-                Text = "Pilih slot profil yang ingin dipakai atau buat slot baru untuk akun IG ke-2/ke-3.\nSetelah berhasil login di Chrome yang terbuka, tutup jendela Chrome tersebut.",
+                Text = "Pilih akun yang sudah ada atau buat slot akun IG baru (misal untuk akun ke-2/ke-3).\nSetelah berhasil login di jendela Chrome yang terbuka, tutup jendela Chrome tersebut.",
                 ForeColor = Theme.TextMuted,
                 Font = new Font("Segoe UI", 8.5f),
-                Location = new Point(22, 46),
-                Size = new Size(416, 36)
+                Location = new Point(22, 44),
+                Size = new Size(456, 36)
             };
 
-            var lblSlot = new Label { Text = "Pilih Profil Instagram:", Location = new Point(22, 92), AutoSize = true };
+            _rbExisting = new RadioButton
+            {
+                Text = "Login / Perbarui Akun Tersimpan",
+                Location = new Point(22, 90),
+                AutoSize = true,
+                ForeColor = Theme.TextPrimary,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Checked = true,
+                Cursor = Cursors.Hand
+            };
+
+            _rbCreateNew = new RadioButton
+            {
+                Text = "Tambah Akun Instagram Baru",
+                Location = new Point(274, 90),
+                AutoSize = true,
+                ForeColor = Theme.TextPrimary,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+
+            // Section 1: Existing account picker (placed at same Y as new input!)
+            _lblSlot = new Label
+            {
+                Text = "Pilih Profil Instagram:",
+                Location = new Point(22, 128),
+                AutoSize = true,
+                ForeColor = Theme.TextMuted
+            };
             _cmbSlot = new ComboBox
             {
-                Location = new Point(22, 114),
-                Size = new Size(416, 28),
+                Location = new Point(22, 150),
+                Size = new Size(456, 28),
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = Theme.BgInput,
                 ForeColor = Theme.TextPrimary
             };
-
             foreach (var p in _profiles)
             {
                 _cmbSlot.Items.Add(p.ComboLabel);
             }
-            _cmbSlot.Items.Add("+ Tambah Profil Akun Baru...");
-            _cmbSlot.SelectedIndex = 0;
+            if (_cmbSlot.Items.Count > 0)
+                _cmbSlot.SelectedIndex = 0;
 
-            var lblNew = new Label { Text = "Nama Slot Baru (contoh: akun2):", Location = new Point(22, 152), AutoSize = true, ForeColor = Theme.TextMuted };
+            // Section 2: New account input (hidden unless _rbCreateNew is checked)
+            _lblNew = new Label
+            {
+                Text = "Nama Profil Baru (tanpa spasi, boleh diedit):",
+                Location = new Point(22, 128),
+                AutoSize = true,
+                ForeColor = Theme.TextMuted
+            };
             _txtNewSlot = new TextBox
             {
-                Location = new Point(22, 174),
-                Size = new Size(416, 28),
+                Location = new Point(22, 150),
+                Size = new Size(456, 28),
                 BackColor = Theme.BgInput,
                 ForeColor = Theme.TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
-                Enabled = (_cmbSlot.SelectedIndex == _cmbSlot.Items.Count - 1)
+                Text = SuggestNextSlotName(_profiles)
             };
-
-            _cmbSlot.SelectedIndexChanged += (s, e) =>
+            _lblNewHint = new Label
             {
-                bool isNew = (_cmbSlot.SelectedIndex == _cmbSlot.Items.Count - 1);
-                _txtNewSlot.Enabled = isNew;
-                if (isNew) _txtNewSlot.Focus();
+                Text = "Contoh: akun2, akun3, atau nama singkat petugas (mis. sanjaya)",
+                Location = new Point(22, 182),
+                AutoSize = true,
+                ForeColor = Theme.TextMuted,
+                Font = new Font("Segoe UI", 8f)
             };
 
             _lblStatus = new Label
@@ -741,38 +786,87 @@ namespace BotPiketLauncher
                 Text = "",
                 ForeColor = Theme.Amber,
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Location = new Point(22, 212),
-                Size = new Size(416, 22)
+                Location = new Point(22, 214),
+                Size = new Size(456, 24)
             };
 
-            var btnClose = new Button
+            _btnClose = new Button
             {
                 Text = "Tutup",
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(216, 244),
-                Size = new Size(90, 34),
+                Location = new Point(184, 254),
+                Size = new Size(92, 36),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.SlateBtn,
                 ForeColor = Theme.TextPrimary,
                 Cursor = Cursors.Hand
             };
-            btnClose.FlatAppearance.BorderSize = 0;
+            _btnClose.FlatAppearance.BorderSize = 0;
 
             _btnOpenChrome = new Button
             {
-                Text = "Buka Chrome untuk Login IG",
-                Location = new Point(314, 244),
-                Size = new Size(124, 34),
+                Text = "Buka Chrome & Login IG",
+                Location = new Point(286, 254),
+                Size = new Size(192, 36),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.Blue,
                 ForeColor = Color.White,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
             _btnOpenChrome.FlatAppearance.BorderSize = 0;
             _btnOpenChrome.Click += async (s, e) => await LaunchChromeLoginAsync();
 
-            Controls.AddRange(new Control[] { lblTitle, lblDesc, lblSlot, _cmbSlot, lblNew, _txtNewSlot, _lblStatus, btnClose, _btnOpenChrome });
+            _rbExisting.CheckedChanged += (s, e) => SyncModeVisibility();
+            _rbCreateNew.CheckedChanged += (s, e) => SyncModeVisibility();
+
+            Controls.AddRange(new Control[]
+            {
+                lblTitle, lblDesc,
+                _rbExisting, _rbCreateNew,
+                _lblSlot, _cmbSlot,
+                _lblNew, _txtNewSlot, _lblNewHint,
+                _lblStatus, _btnClose, _btnOpenChrome
+            });
+
+            SyncModeVisibility();
+        }
+
+        private void SyncModeVisibility()
+        {
+            bool createMode = _rbCreateNew.Checked;
+            _lblSlot.Visible = !createMode;
+            _cmbSlot.Visible = !createMode;
+
+            _lblNew.Visible = createMode;
+            _txtNewSlot.Visible = createMode;
+            _lblNewHint.Visible = createMode;
+
+            if (createMode)
+            {
+                if (string.IsNullOrWhiteSpace(_txtNewSlot.Text))
+                    _txtNewSlot.Text = SuggestNextSlotName(_profiles);
+                _txtNewSlot.Focus();
+                _txtNewSlot.SelectAll();
+            }
+        }
+
+        private static string SuggestNextSlotName(List<ProfileItem> existing)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (existing != null)
+            {
+                foreach (var p in existing)
+                    used.Add(p.Name);
+            }
+            for (int n = 2; n <= 50; n++)
+            {
+                string cand = "akun" + n;
+                string candUnder = "akun_" + n;
+                if (!used.Contains(cand) && !used.Contains(candUnder))
+                    return cand;
+            }
+            return "akun_baru";
         }
 
         private async Task LaunchChromeLoginAsync()
@@ -788,9 +882,14 @@ namespace BotPiketLauncher
 
             string profileDir;
             string displayLabel;
-            int idx = _cmbSlot.SelectedIndex;
-            if (idx >= 0 && idx < _profiles.Count)
+            if (!_rbCreateNew.Checked)
             {
+                int idx = _cmbSlot.SelectedIndex;
+                if (idx < 0 || idx >= _profiles.Count)
+                {
+                    MessageBox.Show(this, "Silakan pilih profil Instagram yang ingin dibuka.", "Profil Belum Dipilih", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
                 profileDir = _profiles[idx].Dir;
                 displayLabel = _profiles[idx].DisplayName;
             }
@@ -799,10 +898,20 @@ namespace BotPiketLauncher
                 string raw = Regex.Replace(_txtNewSlot.Text.Trim(), @"[^a-zA-Z0-9._-]+", "_").Trim('.', '_', '-');
                 if (string.IsNullOrEmpty(raw) || raw.Equals("default", StringComparison.OrdinalIgnoreCase) || raw.Equals("utama", StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBox.Show(this, "Masukkan nama profil baru yang valid (misal: akun2).", "Nama Profil Tidak Valid", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "Masukkan nama profil baru yang valid (misal: akun2 atau nama singkat).", "Nama Profil Tidak Valid", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    _txtNewSlot.Focus();
                     return;
                 }
                 if (raw.Length > 40) raw = raw.Substring(0, 40);
+                foreach (var p in _profiles)
+                {
+                    if (p.Name.Equals(raw, StringComparison.OrdinalIgnoreCase))
+                    {
+                        MessageBox.Show(this, "Profil \"" + raw + "\" sudah ada! Pilih mode \"Login / Perbarui Akun Tersimpan\" atau gunakan nama lain.", "Profil Sudah Ada", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        _txtNewSlot.Focus();
+                        return;
+                    }
+                }
                 profileDir = Path.Combine(_appDir, ".chrome_profiles", raw);
                 displayLabel = raw;
             }
@@ -810,6 +919,9 @@ namespace BotPiketLauncher
             Directory.CreateDirectory(profileDir);
             _launching = true;
             _btnOpenChrome.Enabled = false;
+            _rbExisting.Enabled = false;
+            _rbCreateNew.Enabled = false;
+            _lblStatus.ForeColor = Theme.Amber;
             _lblStatus.Text = "Chrome terbuka untuk \"" + displayLabel + "\". Tutup Chrome setelah selesai login...";
 
             await Task.Run(() =>
@@ -829,9 +941,19 @@ namespace BotPiketLauncher
 
             _launching = false;
             _btnOpenChrome.Enabled = true;
+            _rbExisting.Enabled = true;
+            _rbCreateNew.Enabled = true;
+            SavedProfileLabel = displayLabel;
             _lblStatus.ForeColor = Theme.Emerald;
-            _lblStatus.Text = "✓ Sesi Instagram \"" + displayLabel + "\" tersimpan!";
-            DialogResult = DialogResult.OK;
+            _lblStatus.Text = "✓ Sesi Instagram \"" + displayLabel + "\" berhasil disimpan!";
+            _btnClose.Text = "✓ Selesai";
+
+            if (_autoCloseOnSuccess)
+            {
+                await Task.Delay(500);
+                DialogResult = DialogResult.OK;
+                Close();
+            }
         }
     }
 
@@ -1996,9 +2118,12 @@ namespace BotPiketLauncher
             var list = new List<ProfileItem>();
             foreach (string k in _workerOrder) list.Add(_workers[k].Profile);
 
-            using (var dlg = new IgLoginForm(_appDir, list))
+            using (var dlg = new IgLoginForm(_appDir, list, true))
             {
-                dlg.ShowDialog(this);
+                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.SavedProfileLabel))
+                {
+                    AppendGlobalSystemLog("✓ Sesi Instagram \"" + dlg.SavedProfileLabel + "\" berhasil disimpan!");
+                }
             }
             await RefreshProfilesAsync();
         }
@@ -2130,6 +2255,11 @@ namespace BotPiketLauncher
                 {
                     IntPtr handle = form.Handle;
                     if (handle == IntPtr.Zero) Environment.Exit(1);
+                }
+                using (var loginDlg = new IgLoginForm(appDir, BotRuntime.LoadProfiles(appDir, null), true))
+                {
+                    IntPtr h2 = loginDlg.Handle;
+                    if (h2 == IntPtr.Zero) Environment.Exit(1);
                 }
                 return;
             }
