@@ -1247,6 +1247,45 @@ function normalizeOutboundForCompare(text) {
     .trim();
 }
 
+const REPETITIVE_STOPWORDS = new Set([
+  'baik',
+  'kak',
+  'kakak',
+  'pak',
+  'ibu',
+  'terima',
+  'kasih',
+  'banyak',
+  'mohon',
+  'bantu',
+  'bantuan',
+  'bantuannya',
+  'dibantu',
+  'ya',
+  'yah',
+  'untuk',
+  'yang',
+  'sudah',
+  'telah',
+  'dari',
+  'dengan',
+  'atas',
+  'ini',
+  'itu',
+  'dan',
+  'nya',
+  'proses',
+  'pengecekan',
+]);
+
+function extractSemanticTokens(normText) {
+  return new Set(
+    String(normText || '')
+      .split(' ')
+      .filter((w) => w.length >= 3 && !REPETITIVE_STOPWORDS.has(w))
+  );
+}
+
 /** Detect if a proposed reply repeats or forces the same request sent previously. */
 function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
   if (!Array.isArray(previousTexts) || previousTexts.length < 2) {
@@ -1254,7 +1293,7 @@ function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
   }
   const normProposed = normalizeOutboundForCompare(proposedText);
   if (!normProposed || normProposed.length < 16) return false;
-  const propTokens = new Set(normProposed.split(' ').filter((w) => w.length >= 3));
+  const propTokens = extractSemanticTokens(normProposed);
 
   const isForcingFdbOrProcess = (norm) =>
     /(?:buatkan\s+tiket\s+fdb|sinkron(?:kan)?\s+status\s+pembayaran)/.test(norm);
@@ -1277,11 +1316,10 @@ function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
     if (!normPrev) continue;
     if (normProposed === normPrev) {
       matchCount++;
-      if (matchCount >= 2 || previousTexts.length >= 2) return true;
       continue;
     }
-    const prevTokens = new Set(normPrev.split(' ').filter((w) => w.length >= 3));
-    if (propTokens.size >= 5 && prevTokens.size >= 5) {
+    const prevTokens = extractSemanticTokens(normPrev);
+    if (propTokens.size >= 4 && prevTokens.size >= 4) {
       let overlap = 0;
       for (const t of propTokens) {
         if (prevTokens.has(t)) overlap++;
@@ -1299,6 +1337,7 @@ function isRepetitiveOrForcingReply(proposedText, previousTexts = []) {
 function evaluateOutboundSafetyGuard({
   outMessages = [],
   proposedText = '',
+  incomingText = '',
   isClosingReply = false,
   maxAiTurnsSetting: maxTurnsOverride = SAFE_MAX_AI_OUTBOUND_DEFAULT,
   globalAiAutoEnabled: globalEnabledOverride = true,
@@ -1343,10 +1382,15 @@ function evaluateOutboundSafetyGuard({
     };
   }
 
+  const csAskedQuestion =
+    /[?]|(?:apakah\s+.*sesuai|konfirmasi|mohon\s+(?:info|informasikan)|boleh\s+diinfo|lampirkan|kirimkan)/i.test(
+      String(incomingText || '')
+    );
+
   if (
     !isClosingReply &&
     proposedText &&
-    aiOutboundCount >= 2 &&
+    (aiOutboundCount >= 3 || (!csAskedQuestion && aiOutboundCount >= 2)) &&
     totalOutboundCount >= 3 &&
     isRepetitiveOrForcingReply(
       proposedText,
@@ -4281,6 +4325,7 @@ async function syncActiveChat(activeTicket) {
         const postCheckGuard = evaluateOutboundSafetyGuard({
           outMessages: outboundHistory,
           proposedText: aiReply.text,
+          incomingText: lastCsMessage,
           isClosingReply,
           maxAiTurnsSetting: currentMaxAiTurns,
           globalAiAutoEnabled: currentGlobalAiEnabled,
