@@ -933,7 +933,7 @@ async function callGeminiFlash({ systemPrompt, userPrompt, imageParts = [] }) {
     return { ok: false, error: 'GEMINI_API_KEY kosong' };
   }
 
-  const geminiModels = ['gemini-flash-latest', 'gemini-3.5-flash-lite'];
+  const geminiModels = ['gemini-3.5-flash-lite', 'gemini-flash-latest'];
   let lastError = 'Error Gemini';
 
   for (const modelName of geminiModels) {
