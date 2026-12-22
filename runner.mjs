@@ -279,6 +279,9 @@ function saveLocalEnv(config) {
 let lastConfigSyncTime = 0;
 let queueWaitReminderMinutes = 2;
 let globalAiAutoEnabled = true;
+let cachedDailyIsActive = true;
+let cachedDailySendTime = '18:00';
+let cachedDailyLastSentDate = '';
 let maxAiTurnsSetting = 4;
 
 function parseQueueWaitMinutes(rawVal, fallback = 2) {
@@ -306,6 +309,7 @@ async function syncRemoteConfig() {
         'queue_wait_reminder_minutes',
         'ai_auto_enabled',
         'max_ai_turns',
+        'daily_recap_email_settings',
       ]);
 
     if (!error && Array.isArray(settingsRows)) {
@@ -351,6 +355,21 @@ async function syncRemoteConfig() {
         if (Number.isFinite(parsedTurns) && parsedTurns > 0) {
           maxAiTurnsSetting = parsedTurns;
         }
+      }
+
+      const recapRow = settingsRows.find((r) => r.key === 'daily_recap_email_settings');
+      if (recapRow?.value && typeof recapRow.value === 'object') {
+        const rv = recapRow.value;
+        cachedDailyIsActive = rv.dailyIsActive ?? true;
+        if (typeof rv.dailySendTime === 'string' && rv.dailySendTime.trim()) {
+          cachedDailySendTime = rv.dailySendTime.trim();
+        }
+        if (typeof rv.dailyAutoLastSentDate === 'string') {
+          cachedDailyLastSentDate = rv.dailyAutoLastSentDate;
+        }
+      }
+      if (lastGateResult?.configVersion) {
+        lastSeenConfigVersion = lastGateResult.configVersion;
       }
     }
   } catch (e) {
@@ -431,9 +450,14 @@ async function notifyWaGroupIfNeeded(ticketId, escalationReason = null) {
 }
 
 let lastWaRetrySweepTime = 0;
+let hasDoneInitialWaRetrySweep = false;
 async function retryPendingWaGroupNotifications() {
+  if (hasDoneInitialWaRetrySweep && Date.now() - lastActivityOrTicketDoneAt > 10 * 60 * 1000) {
+    return; // Jangan bangunkan Neon saat bot standby lama
+  }
   if (Date.now() - lastWaRetrySweepTime < 120000) return;
   lastWaRetrySweepTime = Date.now();
+  hasDoneInitialWaRetrySweep = true;
 
   try {
     const { data: sourceRows, error } = await db
@@ -4514,11 +4538,78 @@ async function checkAndRefreshSession() {
 // Cek Bentrok Akun Instagram & Kirim Heartbeat Multi-Bot (1 email petugas boleh jalankan >1 akun IG berbeda)
 let lastHeartbeatTime = 0;
 let currentActiveTicketId = null;
+let cloudflareGateSupported = true;
+let lastGateResult = null;
+let lastSeenConfigVersion = 0;
+let lastGatePollTime = 0;
+let lastActivityOrTicketDoneAt = Date.now();
+let forceCheckNeonUntilMs = 0;
+let lastClaimQueueEmpty = false;
+let runCycleFn = null;
+
+async function callBotGateApi(payload) {
+  if (!cloudflareGateSupported) return null;
+  try {
+    const token = await cloud.getAccessToken();
+    const endpoint = `${siteUrl.replace(/\/+$/, '')}/api/ticketing/bot-gate`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.status === 404) {
+      cloudflareGateSupported = false;
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (data && data.gateAvailable === false) {
+      cloudflareGateSupported = false;
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
 
 async function syncWorkerAndCheckConflict(activeTicketId = null) {
   try {
     myUserEmail = (cloud.getCachedUserEmail() || myUserEmail || 'Petugas Piket').trim();
     const nowIso = new Date().toISOString();
+
+    const gate = await callBotGateApi({
+      action: 'heartbeat',
+      bot_id: MY_BOT_ID,
+      ig_user_id: myIgUserId,
+      ig_username: myIgUsername,
+      user_email: myUserEmail,
+      hostname: os.hostname(),
+      active_ticket_id: activeTicketId,
+    });
+
+    if (gate) {
+      lastGateResult = gate;
+      lastGatePollTime = Date.now();
+      if (!gate.ok && gate.reason === 'conflict') {
+        const igLabel = myIgUsername ? `@${myIgUsername}` : `ID ${myIgUserId}`;
+        const conflictMsg = `⛔ [BENTROK AKUN INSTAGRAM] Akun IG ${igLabel} sedang aktif dipakai oleh device "${gate.conflict?.hostname || '-'}" (${gate.conflict?.user_email || '-'}). Gunakan akun IG lain atau tutup bot di device tersebut!`;
+        if (conflictMsg !== lastConflictLog) {
+          lastConflictLog = conflictMsg;
+          logEvent(`\n${conflictMsg}`);
+        }
+        updateStatusLine('⏸️ Bot dijeda otomatis karena akun IG aktif di jendela/device lain. Menunggu akun dilepas...');
+        return { ok: false, reason: 'conflict', gate };
+      }
+      lastConflictLog = '';
+      return { ok: true, gate };
+    }
+
+    // Fallback ke Neon langsung hanya jika Cloudflare Bot Gate tidak tersedia (misal mode dev lokal)
 
     // Update legacy heartbeat untuk kompatibilitas mundur
     try {
@@ -4624,6 +4715,10 @@ async function syncWorkerAndCheckConflict(activeTicketId = null) {
 
 async function setWorkerOffline() {
   try {
+    await callBotGateApi({ action: 'mark_offline', bot_id: MY_BOT_ID });
+    if (cloudflareGateSupported && !currentActiveTicketId) {
+      return; // Saat standby di Cloudflare Gate, tidak perlu membangunkan Neon ketika keluar
+    }
     const nowIso = new Date().toISOString();
     if (multiBotSchemaReady) {
       await db
@@ -4659,8 +4754,17 @@ function setupRealtimeOutboundListener() {
       .channel('tickets-realtime-feed')
       .on('broadcast', { event: 'ticket_changed' }, async (msg) => {
         try {
-          if (lastConflictLog || !currentActiveTicketId) return;
+          if (lastConflictLog) return;
           const payload = msg?.payload;
+          if (!currentActiveTicketId) {
+            if (payload?.action === 'create' || payload?.action === 'requeue' || payload?.action === 'sync') {
+              forceCheckNeonUntilMs = Date.now() + 20000;
+              if (typeof runCycleFn === 'function') {
+                void runCycleFn();
+              }
+            }
+            return;
+          }
           if (payload?.ticketId && payload.ticketId !== currentActiveTicketId) return;
 
           const { data: activeTicket } = await db
@@ -4752,7 +4856,11 @@ async function findMyActiveTicket() {
 
 // Klaim secara atomik tiket queued berikutnya SEBELUM mengetik ke Instagram
 async function claimNextQueuedTicket() {
+  lastClaimQueueEmpty = false;
   // Hormati switch "Antrean Otomatis" dari Dashboard Web
+  if (lastGateResult && lastGateResult.autoQueueEnabled === false) {
+    return null;
+  }
   const { data: autoQueueSetting } = await db
     .from('ticketing_settings')
     .select('value')
@@ -4771,11 +4879,15 @@ async function claimNextQueuedTicket() {
     .order('created_at', { ascending: true })
     .limit(5);
 
-  if (!candidates || candidates.length === 0) return null;
+  if (!candidates || candidates.length === 0) {
+    lastClaimQueueEmpty = true;
+    return null;
+  }
 
   const nowIso = new Date().toISOString();
 
-  for (const candidate of candidates) {
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const candidate = candidates[idx];
     if (multiBotSchemaReady && myIgUserId) {
       // KLAIM ATOMIK: hanya 1 bot yang berhasil mengubah status queued + runner_ig_id IS NULL
       const { data: claimed, error: claimErr } = await db
@@ -4800,6 +4912,7 @@ async function claimNextQueuedTicket() {
       }
 
       if (claimed) {
+        lastClaimQueueEmpty = candidates.length <= 1;
         return claimed;
       }
       // Jika null berarti sudah diambil bot lain 1 milidetik lalu -> lanjut ke kandidat berikutnya
@@ -4815,10 +4928,14 @@ async function claimNextQueuedTicket() {
         .eq('status', 'queued')
         .select('*')
         .maybeSingle();
-      if (claimed) return claimed;
+      if (claimed) {
+        lastClaimQueueEmpty = candidates.length <= 1;
+        return claimed;
+      }
     }
   }
 
+  lastClaimQueueEmpty = true;
   return null;
 }
 
@@ -4841,6 +4958,18 @@ async function checkAndTriggerDailyAttendanceRecap() {
     const dd = String(wita.getDate()).padStart(2, '0');
     const todayWitaStr = `${yyyy}-${mm}-${dd}`;
 
+    // Skip cepat tanpa menyentuh Neon jika rekap hari ini sudah selesai atau belum jam kirimnya
+    if (!cachedDailyIsActive) return;
+    if (cachedDailyLastSentDate === todayWitaStr || lastGateResult?.dailyRecapDateDone === todayWitaStr) {
+      return;
+    }
+    const [cachedHour, cachedMin] = (cachedDailySendTime || '18:00').split(':').map(Number);
+    const cachedTargetMins = cachedHour * 60 + (cachedMin || 0);
+    const nowWitaMins = wita.getHours() * 60 + wita.getMinutes();
+    if (nowWitaMins < cachedTargetMins) {
+      return;
+    }
+
     // 2. Baca pengaturan rekapan harian dari ticketing_settings
     const { data: settingRow } = await db
       .from('ticketing_settings')
@@ -4854,7 +4983,11 @@ async function checkAndTriggerDailyAttendanceRecap() {
 
     // Cek apakah hari ini sudah pernah berhasil dikirim otomatis
     const isAlreadySentToday = Boolean(val.dailyAutoLastSentDate === todayWitaStr);
-    if (isAlreadySentToday) return;
+    if (isAlreadySentToday) {
+      cachedDailyLastSentDate = todayWitaStr;
+      await callBotGateApi({ action: 'mark_recap_done', dailyRecapDateDone: todayWitaStr });
+      return;
+    }
 
     // Anti-bentrok jika baru dicoba < 90 detik lalu
     if (val.dailyLastAttemptAt) {
@@ -4900,8 +5033,12 @@ async function checkAndTriggerDailyAttendanceRecap() {
       : null;
 
     if (res.ok && result?.success && harianResult?.alreadySent) {
+      cachedDailyLastSentDate = todayWitaStr;
+      await callBotGateApi({ action: 'mark_recap_done', dailyRecapDateDone: todayWitaStr });
       logEvent(`[REKAP ABSEN] ℹ️ Rekap absen harian sudah diproses/terkirim oleh proses lain.`);
     } else if (res.ok && result?.success && (!harianResult || harianResult.success !== false)) {
+      cachedDailyLastSentDate = todayWitaStr;
+      await callBotGateApi({ action: 'mark_recap_done', dailyRecapDateDone: todayWitaStr });
       logEvent(`[REKAP ABSEN] ✓ Rekap absen harian berhasil diproses otomatis oleh Bot Runner!`);
     } else {
       const errDetail =
@@ -5065,15 +5202,32 @@ async function startBotLoop() {
         return;
       }
 
-      // Cek sinkronisasi konfigurasi AI berkala (~5 menit sekali)
-      if (Date.now() - lastConfigSyncTime > 300000) {
+      // Saat standby penuh di Cloudflare Gate, cek DO tiap ~10 detik (0 query ke Neon!)
+      if (
+        !currentActiveTicketId &&
+        cloudflareGateSupported &&
+        lastGateResult &&
+        !lastGateResult.shouldCheckNeon &&
+        Date.now() > forceCheckNeonUntilMs &&
+        Date.now() - lastGatePollTime < 9000
+      ) {
+        await checkAndTriggerDailyAttendanceRecap();
+        return;
+      }
+
+      // Cek sinkronisasi konfigurasi AI hanya saat startup atau ada perubahan di Cloudflare Gate (atau 5 menit jika tanpa Gate)
+      const needsConfigSync =
+        lastSeenConfigVersion === 0 ||
+        (lastGateResult?.configVersion && lastGateResult.configVersion !== lastSeenConfigVersion) ||
+        (!cloudflareGateSupported && Date.now() - lastConfigSyncTime > 300000);
+      if (needsConfigSync) {
         await syncRemoteConfig();
       }
 
-      // Cek dan picu pengiriman rekapan absensi harian otomatis jika waktu target tiba (~1 menit sekali)
+      // Cek dan picu pengiriman rekapan absensi harian otomatis jika waktu target tiba
       await checkAndTriggerDailyAttendanceRecap();
 
-      // Cek & kirim ulang notifikasi WA grup yang tertunda akibat gangguan jaringan (~2 menit sekali)
+      // Cek & kirim ulang notifikasi WA grup yang tertunda hanya saat startup / baru selesai tiket
       await retryPendingWaGroupNotifications();
 
       const maybeApplySelfUpdate = async () => {
@@ -5150,13 +5304,28 @@ async function startBotLoop() {
         logEvent(`\n✅ [IG TERDETEKSI] Akun Instagram aktif: ${getRunnerLabel()} (ID: ${igInfo.igUserId})`);
       }
 
-      // Cek bentrok akun (Opsi A: IG + Email) dan perbarui heartbeat berkala (~10 detik atau saat sedang konflik)
-      if (Date.now() - lastHeartbeatTime > 10000 || lastConflictLog) {
+      // Cek bentrok akun (Opsi A: IG + Email) dan perbarui heartbeat/status Cloudflare Gate berkala
+      let activeGate = lastGateResult;
+      if (Date.now() - lastHeartbeatTime > 9000 || lastConflictLog || Date.now() <= forceCheckNeonUntilMs) {
         lastHeartbeatTime = Date.now();
         const statusRes = await syncWorkerAndCheckConflict(currentActiveTicketId);
+        if (statusRes.gate) activeGate = statusRes.gate;
         if (!statusRes.ok) {
           return; // Berhenti memproses tiket selama masih bentrok atau belum login IG
         }
+      }
+
+      // Bila Cloudflare Gate aktif, tidak sedang pegang tiket, dan antrean kosong -> lewati Neon (biarkan Neon Scale-to-Zero!)
+      if (
+        !currentActiveTicketId &&
+        cloudflareGateSupported &&
+        activeGate &&
+        !activeGate.shouldCheckNeon &&
+        Date.now() > forceCheckNeonUntilMs
+      ) {
+        if (await maybeApplySelfUpdate()) return;
+        updateStatusLine(`[${getRunnerLabel()}] Standby | Cloudflare Gate aktif (Neon hemat)...`);
+        return;
       }
 
       // 1. Cek apakah ada tiket aktif MILIK AKUN IG INI
@@ -5165,6 +5334,7 @@ async function startBotLoop() {
       if (activeTicket) {
         const wasIdle = currentActiveTicketId !== activeTicket.id;
         currentActiveTicketId = activeTicket.id;
+        lastActivityOrTicketDoneAt = Date.now();
 
         if (wasIdle) {
           lastHeartbeatTime = Date.now();
@@ -5183,9 +5353,13 @@ async function startBotLoop() {
         updateStatusLine(`[${getRunnerLabel()}] Tiket aktif: "${activeTicket.name}" | Memeriksa chat...`);
         await syncActiveChat(activeTicket);
       } else {
+        const wasActive = Boolean(currentActiveTicketId);
         currentActiveTicketId = null;
         resumedAnnouncedTicketId = null;
         lastReportedChatSig = '';
+        if (wasActive) {
+          lastActivityOrTicketDoneAt = Date.now();
+        }
 
         // Cek pembaruan SEBELUM mengklaim tiket antrean berikutnya agar versi lama tidak memproses tiket baru
         if (await maybeApplySelfUpdate()) return;
@@ -5195,11 +5369,34 @@ async function startBotLoop() {
 
         if (claimedTicket) {
           currentActiveTicketId = claimedTicket.id;
+          lastActivityOrTicketDoneAt = Date.now();
+          forceCheckNeonUntilMs = 0;
           clearStatusLine();
           lastHeartbeatTime = Date.now();
           await syncWorkerAndCheckConflict(claimedTicket.id);
+          if (lastClaimQueueEmpty && cloudflareGateSupported && activeGate?.workVersion) {
+            const idleRes = await callBotGateApi({
+              action: 'mark_idle',
+              bot_id: MY_BOT_ID,
+              workVersion: activeGate.workVersion,
+            });
+            if (idleRes?.accepted && lastGateResult) {
+              lastGateResult = { ...lastGateResult, shouldCheckNeon: false };
+            }
+          }
           await dispatchTicket(claimedTicket);
         } else {
+          forceCheckNeonUntilMs = 0;
+          if (cloudflareGateSupported && activeGate?.workVersion && activeGate.shouldCheckNeon) {
+            const idleRes = await callBotGateApi({
+              action: 'mark_idle',
+              bot_id: MY_BOT_ID,
+              workVersion: activeGate.workVersion,
+            });
+            if (idleRes?.accepted && lastGateResult) {
+              lastGateResult = { ...lastGateResult, shouldCheckNeon: false };
+            }
+          }
           updateStatusLine(`[${getRunnerLabel()}] Standby | Menunggu tiket antrean baru...`);
         }
       }
@@ -5210,6 +5407,7 @@ async function startBotLoop() {
     }
   };
 
+  runCycleFn = runCycle;
   await runCycle();
   setInterval(runCycle, 4000);
 }
