@@ -2007,7 +2007,7 @@ async function launchChrome(headless = true) {
     executablePath: chromePath,
     userDataDir: profileDir,
     headless: headless,
-    defaultViewport: { width: 1280, height: 800 },
+    defaultViewport: { width: 1280, height: 960 },
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
@@ -2063,23 +2063,32 @@ async function scrollChatToBottom(page) {
       for (const c of candidates) {
         if (!c || seen.has(c)) continue;
         seen.add(c);
-        const targetTop = Math.max(0, c.scrollHeight - c.clientHeight);
-        if (Math.abs(c.scrollTop - targetTop) > 4) {
-          c.scrollTop = c.scrollHeight;
-          scrolled = true;
+        const style = window.getComputedStyle(c);
+        const isReverse = style.flexDirection === 'column-reverse';
+        if (isReverse) {
+          if (Math.abs(c.scrollTop) > 4) {
+            c.scrollTop = 0;
+            scrolled = true;
+          }
+        } else {
+          const targetTop = Math.max(0, c.scrollHeight - c.clientHeight);
+          if (Math.abs(c.scrollTop - targetTop) > 4) {
+            c.scrollTop = c.scrollHeight;
+            scrolled = true;
+          }
         }
       }
       return scrolled;
     });
     if (didScroll) {
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 350));
     }
   } catch { }
 }
 
-async function scrollChatUpStep(page, stepPx = 750) {
+async function scrollChatUpStep(page, stepPx = 700) {
   try {
-    const moved = await page.evaluate((px) => {
+    const domResult = await page.evaluate((px) => {
       const mainEl = document.querySelector('div[role="main"]') || document.body;
       const candidates = [
         mainEl.querySelector('div[role="grid"]'),
@@ -2092,19 +2101,46 @@ async function scrollChatUpStep(page, stepPx = 750) {
       ];
 
       let scrolled = false;
+      let wheelPoint = null;
       const seen = new Set();
       for (const c of candidates) {
         if (!c || seen.has(c)) continue;
         seen.add(c);
-        if (c.scrollTop > 4) {
+        if (!wheelPoint) {
+          const rect = c.getBoundingClientRect();
+          if (rect.width > 120 && rect.height > 150) {
+            wheelPoint = {
+              x: Math.round(rect.left + rect.width / 2),
+              y: Math.round(rect.top + rect.height / 2),
+            };
+          }
+        }
+        const style = window.getComputedStyle(c);
+        const isReverse = style.flexDirection === 'column-reverse';
+        if (isReverse) {
+          const minTop = -Math.max(0, c.scrollHeight - c.clientHeight);
+          if (c.scrollTop > minTop + 4) {
+            c.scrollTop = Math.max(minTop, c.scrollTop - px);
+            scrolled = true;
+          }
+        } else if (c.scrollTop > 4) {
           c.scrollTop = Math.max(0, c.scrollTop - px);
           scrolled = true;
         }
       }
-      return scrolled;
+      return { scrolled, wheelPoint };
     }, stepPx);
+
+    let moved = Boolean(domResult?.scrolled);
+    if (!moved && domResult?.wheelPoint) {
+      await page.mouse.move(domResult.wheelPoint.x, domResult.wheelPoint.y);
+      await page.mouse.wheel({ deltaY: -stepPx });
+      moved = true;
+    }
+
     if (moved) {
-      await new Promise((r) => setTimeout(r, 320));
+      // Beri waktu cukup agar virtual scroller & frame gambar Instagram ter-mount di DOM
+      await new Promise((r) => setTimeout(r, 550));
     }
     return moved;
   } catch {
@@ -2115,19 +2151,45 @@ async function scrollChatUpStep(page, stepPx = 750) {
 function hasOpeningInMessages(messages, activeTicket) {
   if (!messages || !activeTicket?.customer_id) return false;
   return messages.some(
-    (item) => item?.direction === 'out' && (item?.text || '').includes(activeTicket.customer_id)
+    (item) => item?.direction === 'out' && !item?.isMedia && (item?.text || '').includes(activeTicket.customer_id)
   );
+}
+
+function hasPreviousTicketBarrier(messages, activeTicket) {
+  if (!messages || messages.length === 0) return false;
+  return messages.some((item) => {
+    if (!item || item.isMedia) return false;
+    const text = (item.text || '').trim();
+    if (!text) return false;
+    if (
+      item.direction === 'out' &&
+      activeTicket?.customer_id &&
+      (text.includes('ID Pelanggan') || text.includes('Nama Pelanggan')) &&
+      !text.includes(activeTicket.customer_id)
+    ) {
+      return true;
+    }
+    const low = text.toLowerCase();
+    return (
+      low.includes('omnichannel satisfaction') ||
+      low.includes('memberikan rating atas pelayanan')
+    );
+  });
 }
 
 function mergeThreadSnapshots(olderMsgs, newerMsgs) {
   if (!olderMsgs || olderMsgs.length === 0) return newerMsgs || [];
   if (!newerMsgs || newerMsgs.length === 0) return olderMsgs;
 
-  const keyOf = (m) => `${m.direction}::${(m.text || '').replace(/\s+/g, ' ').trim()}`;
+  const keyOf = (m) =>
+    m?.isMedia
+      ? `__MEDIA__::${m.direction}`
+      : `${m.direction}::${(m.text || '').replace(/\s+/g, ' ').trim()}`;
   const newerKeys = newerMsgs.map(keyOf);
 
-  // Cari anchor overlap terdalam dari bagian akhir olderMsgs yang cocok di bagian awal newerMsgs
+  // Prioritaskan anchor pesan teks nyata (!isMedia) agar deretan foto identik tidak salah merge
   for (let i = olderMsgs.length - 1; i >= 0; i--) {
+    if (olderMsgs[i]?.isMedia) continue;
     const k = keyOf(olderMsgs[i]);
     if (!k) continue;
     const matchInNewer = newerKeys.indexOf(k);
@@ -2136,23 +2198,49 @@ function mergeThreadSnapshots(olderMsgs, newerMsgs) {
     }
   }
 
+  // Fallback jika batas snapshot jatuh tepat di deretan gambar: cocokkan suffix older == prefix newer terpanjang
+  const maxOverlap = Math.min(olderMsgs.length, newerMsgs.length);
+  for (let len = maxOverlap; len >= 1; len--) {
+    let allMatch = true;
+    for (let j = 0; j < len; j++) {
+      if (keyOf(olderMsgs[olderMsgs.length - len + j]) !== newerKeys[j]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      return [...olderMsgs.slice(0, olderMsgs.length - len), ...newerMsgs];
+    }
+  }
+
   return [...olderMsgs, ...newerMsgs];
 }
 
-async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessages, maxSteps = 10) {
+async function scrapeThreadWithScrollRecovery(page, activeTicket, initialMessages, maxSteps = 18) {
   let combined = Array.isArray(initialMessages) ? initialMessages : [];
   if (!activeTicket?.customer_id || hasOpeningInMessages(combined, activeTicket)) {
     return combined;
   }
 
   try {
+    let stalledSteps = 0;
     for (let step = 0; step < maxSteps; step++) {
-      const moved = await scrollChatUpStep(page, 750);
-      if (!moved) break;
+      const moved = await scrollChatUpStep(page, 700);
+      if (!moved) {
+        stalledSteps++;
+        if (stalledSteps >= 2) break;
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      stalledSteps = 0;
       const snap = await scrapeRawThreadMessages(page);
       if (snap && snap.length > 0) {
         combined = mergeThreadSnapshots(snap, combined);
         if (hasOpeningInMessages(combined, activeTicket)) {
+          break;
+        }
+        // Jika sudah mundur melewati batas tiket sebelumnya dan tidak ketemu opening, hentikan agar tidak bablas ke atas
+        if (step >= 3 && hasPreviousTicketBarrier(snap, activeTicket)) {
           break;
         }
       }
@@ -2542,12 +2630,8 @@ async function dispatchTicket(ticket) {
     await scrollChatToBottom(page);
     await new Promise((r) => setTimeout(r, 1000));
 
-    console.log('   Mengetik teks keluhan tiket baru...');
-    await sendMessageToDirectThread(page, messageText);
-    openingSent = true;
-    console.log('   ✓ Teks pesan terkirim.');
-
-    // Upload foto keluhan jika ada (prioritas Neon evidence_files /api/media, fallback Supabase Storage)
+    // Upload foto keluhan LEBIH DULU agar teks pembuka (ID Pelanggan) tepat di atas balasan CS
+    // dan tidak tergeser keluar DOM oleh virtual scroller Instagram ketika ada banyak foto.
     const { data: images } = await db
       .from('ticket_images')
       .select('*')
@@ -2556,9 +2640,15 @@ async function dispatchTicket(ticket) {
 
     let uploadedInitialIds = [];
     if (images && images.length > 0) {
-      console.log(`   Mengunggah ${images.length} foto lampiran...`);
+      console.log(`   Mengunggah ${images.length} foto lampiran terlebih dahulu...`);
       uploadedInitialIds = await uploadTicketImagesToInstagram(page, images);
     }
+
+    console.log('   Mengetik teks keluhan tiket baru...');
+    await sendMessageToDirectThread(page, messageText);
+    openingSent = true;
+    console.log('   ✓ Teks pesan terkirim.');
+
     await saveUploadedImageTracking(ticket.id, uploadedInitialIds);
 
     const now = new Date().toISOString();
@@ -3024,11 +3114,31 @@ async function scrapeRawThreadMessages(page) {
       return 'in';
     }
 
-    const allNodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"]'));
+    const allNodes = Array.from(document.querySelectorAll('div[dir="auto"], span[dir="auto"], img'));
     const acceptedSet = new Set();
-    const leafNodes = [];
+    const items = [];
     for (const n of allNodes) {
       if (isInsideIgnoredContainer(n)) continue;
+
+      if (n.tagName === 'IMG') {
+        const altLow = (n.getAttribute('alt') || '').toLowerCase();
+        if (altLow.includes('profile') || altLow.includes('avatar') || altLow.includes('iconnet')) {
+          continue;
+        }
+        const rect = n.getBoundingClientRect();
+        // Hanya tangkap gambar lampiran chat nyata (>= 90x90 px), bukan avatar atau ikon emoji kecil
+        if (rect.width < 90 || rect.height < 90) continue;
+        if (!n.closest('[role="grid"], [role="main"]')) continue;
+        const direction = detectDirection(n);
+        if (direction === 'ignore') continue;
+        items.push({
+          text: direction === 'out' ? '__IG_MEDIA_OUT__' : '__IG_MEDIA_IN__',
+          direction,
+          isMedia: true,
+        });
+        continue;
+      }
+
       // Lewati jika node induknya sudah diambil sebagai bubble utuh
       let coveredByAncestor = false;
       let anc = n.parentElement;
@@ -3057,11 +3167,6 @@ async function scrapeRawThreadMessages(page) {
       }
 
       acceptedSet.add(n);
-      leafNodes.push(n);
-    }
-
-    const items = [];
-    for (const n of leafNodes) {
       const text = n.innerText?.replace(/\s+/g, ' ').trim();
       if (!text) continue;
       const lower = text.toLowerCase();
@@ -3070,7 +3175,7 @@ async function scrapeRawThreadMessages(page) {
 
       const direction = detectDirection(n);
       if (direction === 'ignore') continue;
-      items.push({ text, direction });
+      items.push({ text, direction, isMedia: false });
     }
 
     return items;
@@ -3268,12 +3373,54 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
         }
       }
       for (let i = secondaryFloor; i < messages.length; i++) {
+        if (messages[i]?.isMedia) continue;
         const m = findMatchInList(messages[i], secondaryAnchors);
         if (m) {
           anchorMsgIdx = i;
           anchorStart = m.direction === 'out' ? i + 1 : i;
           break;
         }
+      }
+    }
+
+    // Fallback khusus tiket berlampiran foto: jika pesan pembuka terdorong keluar oleh deretan foto keluar ('out' media),
+    // atau kita sudah menemukan penutup tiket sebelumnya (omnichannel satisfaction / otherTicketBarrier), mulai tepat setelah blok foto / barrier tsb.
+    let mediaAnchorStart = -1;
+    let mediaAnchorIdx = -1;
+    if (anchorStart === -1 && custStart === -1) {
+      let prevBarrierIdx = otherTicketBarrierIdx;
+      for (let i = messages.length - 1; i >= minIdx; i--) {
+        if (messages[i]?.isMedia) continue;
+        const tLow = (messages[i].text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (
+          tLow.includes('omnichannel satisfaction') ||
+          tLow.includes('memberikan rating atas pelayanan')
+        ) {
+          prevBarrierIdx = Math.max(prevBarrierIdx, i);
+          break;
+        }
+      }
+
+      const hasTicketMedia = (uploadedImageIdsByTicket.get(activeTicket.id)?.size || 0) > 0;
+      const scanFrom = prevBarrierIdx >= 0 ? prevBarrierIdx + 1 : minIdx;
+      const firstMediaAfter =
+        hasTicketMedia || prevBarrierIdx >= 0
+          ? messages.findIndex((m, idx) => idx >= scanFrom && m?.isMedia && m.direction === 'out')
+          : -1;
+      if (firstMediaAfter !== -1) {
+        let lastContigMedia = firstMediaAfter;
+        while (
+          lastContigMedia + 1 < messages.length &&
+          messages[lastContigMedia + 1]?.isMedia &&
+          messages[lastContigMedia + 1].direction === 'out'
+        ) {
+          lastContigMedia++;
+        }
+        mediaAnchorIdx = lastContigMedia;
+        mediaAnchorStart = lastContigMedia + 1;
+      } else if (prevBarrierIdx >= 0 && prevBarrierIdx + 1 < messages.length) {
+        mediaAnchorIdx = prevBarrierIdx;
+        mediaAnchorStart = prevBarrierIdx + 1;
       }
     }
 
@@ -3291,6 +3438,9 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
     } else if (custStart !== -1) {
       openingMsgIndex = custMsgIdx;
       startIndex = custStart;
+    } else if (mediaAnchorStart !== -1) {
+      openingMsgIndex = mediaAnchorIdx;
+      startIndex = mediaAnchorStart;
     } else if (activeTicket.started_at && !options.requireOpeningIndex) {
       openingMsgIndex = minIdx;
       startIndex = minIdx;
@@ -3310,6 +3460,7 @@ async function extractTicketCsBubbles(messages, activeTicket, options = {}) {
 
   for (let i = startIndex; i < messages.length; i++) {
     const item = messages[i];
+    if (item?.isMedia) continue;
     const m = item.text?.trim();
     if (!m) continue;
 
@@ -3606,7 +3757,7 @@ async function waitForCsSessionClose(page, closingText, activeTicket, closingSta
         requireOpeningIndex: true,
       });
       if (closeOpeningIdx === -1 && ticketObj?.customer_id) {
-        rawMsgs = await scrapeThreadWithScrollRecovery(page, ticketObj, rawMsgs, 3);
+        rawMsgs = await scrapeThreadWithScrollRecovery(page, ticketObj, rawMsgs, 8);
         const recovered = await extractTicketCsBubbles(rawMsgs, ticketObj, {
           syncManualOut: true,
           requireOpeningIndex: true,
@@ -3857,7 +4008,7 @@ async function syncActiveChat(activeTicket) {
     if (dbReadFailed) return;
 
     if (openingMsgIndex === -1 && activeTicket.customer_id) {
-      messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 10);
+      messages = await scrapeThreadWithScrollRecovery(page, activeTicket, messages, 18);
       ({ csBubbles, unansweredCsBubbles, hasOutAfterLastCs, openingMsgIndex, dbReadFailed } = await extractTicketCsBubbles(messages, activeTicket, {
         syncManualOut: true,
         requireOpeningIndex: true,
@@ -5442,8 +5593,10 @@ export {
   detectTicketCategory,
   evaluateOutboundSafetyGuard,
   filterPendingTicketImages,
+  hasOpeningInMessages,
   isKnownOutboundText,
   isRepetitiveOrForcingReply,
+  mergeThreadSnapshots,
   normalizeOutboundForDedup,
 };
 
