@@ -878,19 +878,20 @@ function getWitaTimeContext() {
 function detectTicketCategory(complaint) {
   const raw = String(complaint || '').trim();
   const upper = raw.toUpperCase();
-  const lower = raw.toLowerCase();
-  if (
-    upper.includes('[KATEGORI: UBAH DATA]') ||
-    /(?:ubah|ganti)\s*(?:password|pw|kata\s*sandi|nama\s*wifi|ssid|email|e-mail|no\.?\s*(?:hp|telp|wa|telepon)|nomor)/.test(lower) ||
-    /(?:nama\s*wifi\s*baru|password\s*baru|ssid\s*baru|email\s*baru|nomor\s*baru)/.test(lower)
-  ) {
-    return 'ubah_data';
+  if (upper.includes('[KATEGORI: FIX BILLING]') || /(?:fix\s*billing|tiket\s*fdb|tanggal\s*bayar\s*terakhir)/i.test(raw)) {
+    return 'fix_billing';
   }
   if (
-    upper.includes('[KATEGORI: FIX BILLING]') ||
-    /(?:fix\s*billing|tanggal\s*bayar\s*terakhir)/.test(lower)
+    upper.includes('[KATEGORI: UBAH DATA]') ||
+    /(?:ubah|ganti|pergantian|perubahan|rubah)\s+(?:data(?:\s+pelanggan)?|password|pw|kata\s*sandi|sandi|nama\s*wi-?fi|ssid|username|email|e-mail|no\.?\s*(?:hp|telp|telepon|wa|kontak)|nomor(?:\s*(?:hp|telp|telepon|wa|kontak))?)/i.test(
+      raw
+    ) ||
+    /(?:nama\s*wi-?fi|ssid|username|password|pw|kata\s*sandi|sandi|email|e-mail|(?:no|nomor)\.?\s*(?:hp|telp|telepon|wa))\s*(?:baru|lama|pengganti)\b/i.test(
+      raw
+    ) ||
+    /(?:^|\n)\s*(?:username|ssid|nama\s*wi-?fi|password|pw|kata\s*sandi|sandi)\s*[:=-]\s*\S+/i.test(raw)
   ) {
-    return 'fix_billing';
+    return 'ubah_data';
   }
   return 'gangguan';
 }
@@ -1101,7 +1102,10 @@ function detectDeterministicEscalation(incomingText, ticket, ticketCategory) {
   }
 
   // 2. CS meminta nomor HP/WA namun data tiket benar-benar tidak punya nomor telepon sama sekali
-  const hasPhone = Boolean((ticket.phone || '').trim() || (ticket.alt_phone || '').trim());
+  const rawHasPhone =
+    /^\[RAW_WA_TEXT\]/i.test(String(ticket.complaint || '').trim()) &&
+    /(?:08|\+?62\s*8)\d[\d\s-]{6,14}/.test(String(ticket.complaint || ''));
+  const hasPhone = Boolean((ticket.phone || '').trim() || (ticket.alt_phone || '').trim() || rawHasPhone);
   if (
     !hasPhone &&
     /(?:informasikan|kirimkan).{0,40}(?:nomor\s*(?:telepon|telp|hp|wa|whatsapp)|no\.?\s*(?:hp|wa|telp))/i.test(raw)
